@@ -19,9 +19,12 @@ import uuid
 
 
 NAME = "Du hast’s! · Spieler rechts"
+NAME_LINKS = "Du hast’s! · Spieler links"
 NICKANZAHL = 3
 V = 0.05  # m/s
 A = 0.5   # m/s²
+# Abstand zwischen den beiden Blickrichtungen im Zeichenspiel (je 12° zur Mitte).
+LINKS_BASISVERSATZ = math.radians(24)
 
 
 @dataclass(frozen=True)
@@ -87,21 +90,41 @@ def nickziele(start, nick):
     return (nick, start) * NICKANZAHL
 
 
-def ausfuehren(roboter_ip=None, home_rad=None, *, nur_pruefen=False):
-    """Startet aus einer der beiden eingelernten Posen und endet immer am Startpunkt."""
+def zielgelenke(punkt, links):
+    if links:
+        return (punkt.q[0] + LINKS_BASISVERSATZ, *punkt.q[1:])
+    return punkt.q
+
+
+def linke_bahndefinition(start, nick):
+    """Dreht Position und Orientierung des Werkzeugs gemeinsam um die Sockelachse."""
+    return [
+        f"rl_drehung = p[0, 0, 0, 0, 0, {LINKS_BASISVERSATZ:.12f}]",
+        "rl_start = pose_trans(rl_drehung, rr_start)",
+        f"rl_start_q = {list(zielgelenke(start, True))}",
+        "rl_nick = pose_trans(rl_drehung, rr_nick)",
+        f"rl_nick_q = {list(zielgelenke(nick, True))}",
+    ]
+
+
+def ausfuehren(roboter_ip=None, home_rad=None, *, nur_pruefen=False, links=False):
+    """Startet aus einer der beiden Zielposen der gewählten Seite und endet am Startpunkt."""
     ip = roboter_ip or os.environ.get("HRI_ROBOT_IP")
     if not ip:
         raise ValueError("Roboter-IP über --roboter-ip oder HRI_ROBOT_IP angeben.")
     start, nick = messpunkte()
+    seite = "links" if links else "rechts"
+    name = NAME_LINKS if links else NAME
+    ziel = "rl" if links else "rr"
     with tempfile.TemporaryDirectory(prefix="hri-nicken-") as tmp, Controller(ip, allow_motion=not nur_pruefen) as c:
         dashboard(ip)
         state = c.snapshot()
         healthy(state)
         for punkt in (start, nick):
-            validate_limits(punkt.q, state)
-        quelle = next((punkt for punkt in (start, nick) if at_target(state, punkt.q)), None)
+            validate_limits(zielgelenke(punkt, links), state)
+        quelle = next((punkt for punkt in (start, nick) if at_target(state, zielgelenke(punkt, links))), None)
         if quelle is None:
-            raise RuntimeError("Der Arm muss in der eingelernten Startpose oder am Nickpunkt stillstehen.")
+            raise RuntimeError(f"Der Arm muss in der Startpose oder am Nickpunkt für {seite} stillstehen.")
         if nur_pruefen:
             print(f"Stillstand bestätigt: {quelle.name}.")
             return
@@ -111,28 +134,33 @@ def ausfuehren(roboter_ip=None, home_rad=None, *, nur_pruefen=False):
             ziele = ((start,) if quelle == nick else ()) + nickziele(start, nick)
             befehle = []
             for nr, punkt in enumerate(ziele):
-                var = "rr_start" if punkt == start else "rr_nick"
+                var = f"{ziel}_start" if punkt == start else f"{ziel}_nick"
                 befehle.extend([f"movel({var}, a={A}, v={V}, r=0)",
                                 f"if not rr_am_ziel({var}, {var}_q):",
                                 f'  socket_send_line("{link.token}:ZIELFEHLER", "hri_control")',
                                 "  halt", "end",
                                 f'socket_send_line("{link.token}:P{nr}", "hri_control")'])
-            var = "rr_start" if quelle == start else "rr_nick"
-            guard = (f"rr_am_ziel({var}, {var}_q) and rr_bahn_ok(rr_start, rr_start_q, rr_nick, rr_nick_q)"
-                     " and rr_bahn_ok(rr_nick, rr_nick_q, rr_start, rr_start_q)")
-            script = monitored_program("hri_nicken_rechts", befehle, "stopl(0.5)", link.address, link.port,
-                                       link.token, guard=guard, setup=bahndefinition(start, nick))
+            var = f"{ziel}_start" if quelle == start else f"{ziel}_nick"
+            guard = (f"rr_am_ziel({var}, {var}_q)"
+                     f" and rr_bahn_ok({ziel}_start, {ziel}_start_q, {ziel}_nick, {ziel}_nick_q)"
+                     f" and rr_bahn_ok({ziel}_nick, {ziel}_nick_q, {ziel}_start, {ziel}_start_q)")
+            setup = bahndefinition(start, nick)
+            if links:
+                setup.extend(linke_bahndefinition(start, nick))
+            script = monitored_program(f"hri_nicken_{seite}", befehle, "stopl(0.5)", link.address, link.port,
+                                       link.token, guard=guard, setup=setup)
             def senden():
                 send_joint_program(c, lauf, script)
                 print("Ausgangsstellung:", quelle.name, "·", " → ".join(p.name for p in ziele), flush=True)
-            run_joint_program(c, start.q, lauf, senden, NAME, "Eingelernte Startpose", 90, link=link)
+            run_joint_program(c, zielgelenke(start, links), lauf, senden, name, f"Startpose {seite}", 90, link=link)
             if link.wegpunkte != [f"P{i}" for i in range(len(ziele))]:
                 raise RuntimeError("Die vollständige Wegpunktfolge wurde nicht bestätigt.")
             print("Drei Nickpunkte und drei Rückwege zur Startpose bestätigt.", flush=True)
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(argv=None, *, links=False):
+    name = NAME_LINKS if links else NAME
+    parser = argparse.ArgumentParser(description=name + " · drei Nickbewegungen zwischen Start und Nickpunkt.")
     modus = parser.add_mutually_exclusive_group()
     modus.add_argument("--dry-run", action="store_true", help="Gespeicherte Bahn anzeigen")
     modus.add_argument("--ausfuehren", action="store_true", help="Geste fahren (Standard)")
@@ -142,15 +170,18 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.dry_run:
         start, nick = messpunkte()
+        print(name)
+        if links:
+            print(f"Basisdrehung gegenüber rechts: {math.degrees(LINKS_BASISVERSATZ):g}°")
         print(" → ".join(p.name for p in (start,) + nickziele(start, nick)))
         return 0
     vorher = signal.signal(signal.SIGTERM, abbrechen)
     try:
-        ausfuehren(args.roboter_ip, nur_pruefen=args.start_pruefen)
+        ausfuehren(args.roboter_ip, nur_pruefen=args.start_pruefen, links=links)
     except KeyboardInterrupt:
         return 130
     except (OSError, RuntimeError, ValueError) as exc:
-        print(f"{NAME} abgebrochen: {exc}", file=sys.stderr)
+        print(f"{name} abgebrochen: {exc}", file=sys.stderr)
         return 1
     finally:
         signal.signal(signal.SIGTERM, vorher)

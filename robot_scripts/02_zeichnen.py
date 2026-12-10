@@ -8,8 +8,8 @@ Starten:
     python3 02_zeichnen.py --karte --dry-run
 
 Spielerseite im Web-Interface auswählen. Standardmäßig reagiert der Controller
-über dem aktuellen Zeichenpunkt. Für einen rechten Treffer fährt er die eingelernten
-Posen an. --gesten-ab-warteposition wählt die Zeichenmitte als Ausgangspunkt.
+über dem aktuellen Zeichenpunkt. Bei einem Treffer nickt er auf der eingelernten
+Bahn, für links um die Sockelachse gedreht. --gesten-ab-warteposition wählt die Zeichenmitte als Ausgangspunkt.
 Alternativ ist eine feste Gestenhaltung über picasso_config.GESTURE_JOINTS_DEG möglich.
 Der Roboter verbindet sich für Wegpunktbestätigungen zurück zum Zeichenrechner
 (dynamischer TCP-Port; im ROS-Container ein vom Roboter erreichbares Netz verwenden).
@@ -24,7 +24,7 @@ import sys
 import picasso_config as cfg
 import shapes
 from picasso_robot import PicassoRobot
-from game_gestures import (DrawingRound, gaze_joints, gesture_anchor, home_gesture, reaction_joints,
+from game_gestures import (DrawingRound, gesture_anchor, home_gesture, reaction_joints,
                            receive_events, split_guess, victory_offsets)
 from game_motion import drawing_motion
 
@@ -146,18 +146,7 @@ def check_targets(targets):
 
 
 def gesture_targets(anchor):
-    return sorted({tuple(q) for side in ('links', 'rechts') for command in ('TRUE', 'FALSE')
-                   for q in reaction_joints(anchor, command, side)})
-
-
-def nod_checks(gaze_q):
-    """Prüft die untere Nickpose relativ zur Blickhaltung der gewählten Seite."""
-    return [f'gaze_q = {gaze_q}',
-            f'bottom = pose_add(get_forward_kin(gaze_q), p[0, 0, -{cfg.NOD_DROP}, 0, 0, 0])',
-            'if not get_inverse_kin_has_solution(bottom, gaze_q):',
-            '  socket_send_line("LIMIT", "game")', '  halt', 'end',
-            'if not is_within_safety_limits(get_inverse_kin(bottom, gaze_q)):',
-            '  socket_send_line("LIMIT", "game")', '  halt', 'end']
+    return sorted({tuple(q) for side in ('links', 'rechts') for q in reaction_joints(anchor, 'FALSE', side)})
 
 
 def measured_gesture_checks():
@@ -167,9 +156,7 @@ def measured_gesture_checks():
         return '[' + ', '.join(joints) + ']'
 
     zero = (0.,) * 6
-    checks = check_targets([relative_q(offsets) for offsets in gesture_targets(zero)])
-    checks.extend(nod_checks(relative_q(gaze_joints(zero, 'links'))))
-    return checks
+    return check_targets([relative_q(offsets) for offsets in gesture_targets(zero)])
 
 
 def preflight_checks(groups, draw_dz, anchor):
@@ -185,9 +172,6 @@ def preflight_checks(groups, draw_dz, anchor):
     lines = [f'if pose_dist(get_actual_tcp_pose(), {wait_pose}) > 0.003:',
              '  socket_send_line("NOT_AT_WAIT", "game")', '  halt', 'end']
     lines.extend(check_targets(targets))
-    if anchor is not None:
-        gaze = gaze_joints(anchor, 'links')
-        lines.extend(nod_checks('[{}]'.format(_fmt(*gaze))))
     return lines
 
 
@@ -326,9 +310,9 @@ def draw_loop(robot, draw_dz, preset=None, karte=None, from_wait=False):
     if from_wait:
         print('Gestenbasis: gemessene Gelenkstellung über der Zeichenmitte.')
     elif anchor is None:
-        if not (math.isfinite(cfg.REACTION_LIFT) and 0 < cfg.LOCAL_NOD_DROP < cfg.REACTION_LIFT - cfg.PEN_LIFT):
-            raise ValueError('Der lokale Nickhub muss positiv sein und die Stiftspitze über PEN_LIFT halten.')
-        print(f'Spielergesten ab {cfg.REACTION_LIFT * 1000:g} mm über dem Papier. Rechter Treffer: eingelernte Posen.')
+        if not (math.isfinite(cfg.REACTION_LIFT) and cfg.REACTION_LIFT >= cfg.PEN_LIFT > 0):
+            raise ValueError('Die Reaktionshöhe muss mindestens der Stifttransporthöhe entsprechen.')
+        print(f'Spielergesten ab {cfg.REACTION_LIFT * 1000:g} mm über dem Papier. Treffer nutzen die eingelernte Nickbahn.')
     field_report()
     go_to_wait(robot, draw_dz)
     while True:

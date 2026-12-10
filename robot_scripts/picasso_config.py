@@ -52,11 +52,9 @@ WAIT_LIFT = 0.04    # Warteposition: so hoch über dem Papier
 # Mit eingespanntem Stift den Weg von der Warteposition und die Gesten prüfen.
 GESTURE_JOINTS_DEG = None
 REACTION_LIFT = 0.020   # Höhe über dem Papier bei einer lokalen Reaktion
-LOCAL_NOD_DROP = 0.008  # von 20 auf 12 mm über dem Papier nicken
 DRAW_SEGMENT = 0.008    # nach spätestens 8 mm Zeichenweg auf Tipps reagieren
 LOOK_DEG = 12           # Basis dreht zum Spieler; positiv = links
 NOD_DROP = 0.025        # senkrechter Nickhub in Metern bei fester Blickrichtung
-NOD_REPEAT = 3          # vollständige Abwärts- und Aufwärtshübe je Treffer
 SHAKE_DEG = 10          # Handgelenk 2
 
 # Pause nach jedem Strich (z. B. Smiley: Kopf - Pause - Auge - Pause - Auge - Pause - Mund),

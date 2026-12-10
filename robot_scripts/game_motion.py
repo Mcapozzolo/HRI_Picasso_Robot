@@ -27,13 +27,17 @@ class Move(IntEnum):
     LOCAL_LIFT = 13    # aktuellen Zeichenpunkt merken und direkt darüber abheben
     LOCAL_TURN = 14    # Drehung um die vertikale Achse durch den angehobenen TCP
     RIGHT_ENTER = 15   # angehobenen Zeichenpunkt merken und zur eingelernten Startpose
-    RIGHT_NOD = 16     # ein vollständiger Hub zwischen beiden eingelernten Posen
-    RIGHT_LEAVE = 17   # über dieselben Wegpunkte zum angehobenen Zeichenpunkt zurück
+    TAUGHT_NOD = 16    # vollständiger Hub für die bei der Anfahrt gewählte Seite
+    TAUGHT_LEAVE = 17  # über dieselben Wegpunkte zum angehobenen Zeichenpunkt zurück
+    LEFT_ENTER = 18    # zur um die Sockelachse gedrehten linken Startpose
+    RIGHT_NOD = TAUGHT_NOD
+    RIGHT_LEAVE = TAUGHT_LEAVE
 
 
 def controller_program(address, port, token, preflight, victory, draw_dz, wait_checks=()):
     """Der Controller quittiert jeden Schritt erst nach der Bewegung (Blendradius 0)."""
     joints = ', '.join(map(str, cfg.NULLPUNKT_JOINTS))
+    start, nick = richtig_rechts.messpunkte()
     lines = [
         f'if not socket_open("{address}", {port}, "game"):',
         '  halt',
@@ -52,10 +56,11 @@ def controller_program(address, port, token, preflight, victory, draw_dz, wait_c
         '  end',
         '  movel(target, a=accel, v=speed, r=0)',
         'end',
-        *richtig_rechts.bahndefinition(*richtig_rechts.messpunkte()),
+        *richtig_rechts.bahndefinition(start, nick),
+        *richtig_rechts.linke_bahndefinition(start, nick),
         'def rr_require(ok):',
         '  if not ok:',
-        '    socket_send_line("RIGHT_POSE_LIMIT", "game")',
+        '    socket_send_line("NOD_POSE_LIMIT", "game")',
         '    halt',
         '  end',
         'end',
@@ -128,37 +133,48 @@ def controller_program(address, port, token, preflight, victory, draw_dz, wait_c
         f'    checked_linear(above, 0.5, {cfg.SPEED_PEN_UP})',
         f'  elif op == {Move.RESTORE.value}:',
         f'    checked_linear(saved, 0.3, {cfg.SPEED_APPROACH})',
-        f'  elif op == {Move.RIGHT_ENTER.value}:',
+        f'  elif op == {Move.RIGHT_ENTER.value} or op == {Move.LEFT_ENTER.value}:',
+        f'    if op == {Move.LEFT_ENTER.value}:',
+        '      nod_start = rl_start',
+        '      nod_start_q = rl_start_q',
+        '      nod_tip = rl_nick',
+        '      nod_tip_q = rl_nick_q',
+        '    else:',
+        '      nod_start = rr_start',
+        '      nod_start_q = rr_start_q',
+        '      nod_tip = rr_nick',
+        '      nod_tip_q = rr_nick_q',
+        '    end',
         '    rr_origin = get_actual_tcp_pose()',
         '    rr_origin_q = get_actual_joint_positions()',
         '    rr_z = z_wait',
         '    if rr_z < rr_origin[2]:',
         '      rr_z = rr_origin[2]',
         '    end',
-        '    if rr_z < rr_start[2]:',
-        '      rr_z = rr_start[2]',
+        '    if rr_z < nod_start[2]:',
+        '      rr_z = nod_start[2]',
         '    end',
         '    rr_above_origin = pose_add(rr_origin, p[0,0,rr_z-rr_origin[2],0,0,0])',
-        '    rr_above_start = pose_add(rr_start, p[0,0,rr_z-rr_start[2],0,0,0])',
+        '    rr_above_start = pose_add(nod_start, p[0,0,rr_z-nod_start[2],0,0,0])',
         '    rr_require(get_inverse_kin_has_solution(rr_above_origin, rr_origin_q))',
-        '    rr_require(get_inverse_kin_has_solution(rr_above_start, rr_start_q))',
+        '    rr_require(get_inverse_kin_has_solution(rr_above_start, nod_start_q))',
         '    rr_q1 = get_inverse_kin(rr_above_origin, rr_origin_q)',
-        '    rr_q2 = get_inverse_kin(rr_above_start, rr_start_q)',
+        '    rr_q2 = get_inverse_kin(rr_above_start, nod_start_q)',
         '    rr_require(rr_bahn_ok(rr_origin, rr_origin_q, rr_above_origin, rr_q1))',
         '    rr_require(rr_bahn_ok(rr_above_origin, rr_q1, rr_above_start, rr_q2))',
-        '    rr_require(rr_bahn_ok(rr_above_start, rr_q2, rr_start, rr_start_q))',
-        '    rr_require(rr_bahn_ok(rr_start, rr_start_q, rr_nick, rr_nick_q))',
-        '    rr_require(rr_bahn_ok(rr_nick, rr_nick_q, rr_start, rr_start_q))',
+        '    rr_require(rr_bahn_ok(rr_above_start, rr_q2, nod_start, nod_start_q))',
+        '    rr_require(rr_bahn_ok(nod_start, nod_start_q, nod_tip, nod_tip_q))',
+        '    rr_require(rr_bahn_ok(nod_tip, nod_tip_q, nod_start, nod_start_q))',
         '    rr_move(rr_above_origin, rr_q1)',
         '    rr_move(rr_above_start, rr_q2)',
-        '    rr_move(rr_start, rr_start_q)',
-        f'  elif op == {Move.RIGHT_NOD.value}:',
-        '    rr_require(rr_am_ziel(rr_start, rr_start_q))',
-        '    rr_move(rr_nick, rr_nick_q)',
-        '    rr_move(rr_start, rr_start_q)',
-        f'  elif op == {Move.RIGHT_LEAVE.value}:',
-        '    rr_require(rr_am_ziel(rr_start, rr_start_q))',
-        '    rr_require(rr_bahn_ok(rr_start, rr_start_q, rr_above_start, rr_q2))',
+        '    rr_move(nod_start, nod_start_q)',
+        f'  elif op == {Move.TAUGHT_NOD.value}:',
+        '    rr_require(rr_am_ziel(nod_start, nod_start_q))',
+        '    rr_move(nod_tip, nod_tip_q)',
+        '    rr_move(nod_start, nod_start_q)',
+        f'  elif op == {Move.TAUGHT_LEAVE.value}:',
+        '    rr_require(rr_am_ziel(nod_start, nod_start_q))',
+        '    rr_require(rr_bahn_ok(nod_start, nod_start_q, rr_above_start, rr_q2))',
         '    rr_require(rr_bahn_ok(rr_above_start, rr_q2, rr_above_origin, rr_q1))',
         '    rr_require(rr_bahn_ok(rr_above_origin, rr_q1, rr_origin, rr_origin_q))',
         '    rr_move(rr_above_start, rr_q2)',

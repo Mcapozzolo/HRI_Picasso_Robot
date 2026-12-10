@@ -145,36 +145,27 @@ class DrawingRound:
     def has_directed_gesture(self, side):
         return side is not None and (self.local_reactions or self.from_wait or self.anchor is not None)
 
-    def nod(self, drop):
-        for _ in range(cfg.NOD_REPEAT):
-            if self.events.terminal_waiting():
-                break
-            self.send(Move.NOD, drop)
-
-    def taught_right_gesture(self):
+    def taught_gesture(self, side):
         if self.events.terminal_waiting():
             return
-        self.send(Move.RIGHT_ENTER)
+        self.send(Move.LEFT_ENTER if side == 'links' else Move.RIGHT_ENTER)
         for _ in range(richtig_rechts.NICKANZAHL):
             if self.events.terminal_waiting():
                 break
-            self.send(Move.RIGHT_NOD)
-        self.send(Move.RIGHT_LEAVE)
+            self.send(Move.TAUGHT_NOD)
+        self.send(Move.TAUGHT_LEAVE)
 
-    def local_gesture(self, command, side):
+    def local_shake(self, side):
         if self.events.terminal_waiting():
             return
         direction = 1 if side == 'links' else -1
         look = direction * math.radians(cfg.LOOK_DEG)
         self.send(Move.LOCAL_TURN, look)
-        if command == 'TRUE':
-            self.nod(cfg.LOCAL_NOD_DROP)
-        else:
-            shake = direction * math.radians(cfg.SHAKE_DEG)
-            for angle in (look + shake, look - shake, look):
-                if self.events.terminal_waiting():
-                    break
-                self.send(Move.LOCAL_TURN, angle)
+        shake = direction * math.radians(cfg.SHAKE_DEG)
+        for angle in (look + shake, look - shake, look):
+            if self.events.terminal_waiting():
+                break
+            self.send(Move.LOCAL_TURN, angle)
         self.send(Move.LOCAL_TURN, 0)
 
     def gesture(self, command, side):
@@ -196,15 +187,13 @@ class DrawingRound:
                     self.send(Move.VICTORY, math.radians(offset))
                 self.send(Move.VICTORY, 0)
             else:
-                print('Nicken' if command == 'TRUE' else 'Kopfschütteln', 'zum Spieler', side)
+                print('Kopfschütteln zum Spieler', side)
                 op = Move.WAIT_OFFSET if self.from_wait else Move.JOINTS
                 reference = (0.,) * 6 if self.from_wait else self.anchor
                 for target in reaction_joints(reference, command, side):
                     if self.events.terminal_waiting():
                         break
                     self.send(op, *target)
-                if command == 'TRUE':
-                    self.nod(cfg.NOD_DROP)
                 if self.anchor is not None:
                     self.send(Move.JOINTS, *self.anchor)
         if save_wait:
@@ -229,10 +218,10 @@ class DrawingRound:
                 local = False
             if command == 'STOP':
                 return 'stopped'
-            if command == 'TRUE' and side == 'rechts' and self.has_directed_gesture(side):
-                self.taught_right_gesture()
+            if command == 'TRUE' and side in ('rechts', 'links') and self.has_directed_gesture(side):
+                self.taught_gesture(side)
             elif local and side is not None:
-                self.local_gesture(command, side)
+                self.local_shake(side)
             elif command == 'TRUE' or self.has_directed_gesture(side):
                 self.gesture(command, side)
             if command == 'TRUE':
