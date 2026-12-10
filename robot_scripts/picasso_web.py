@@ -398,6 +398,7 @@ HTML_PAGE = """
         }
 
         function setPhase(phase, text) {
+            document.querySelector('#voiceResult output')?.remove();
             phaseVersion++;
             const badge = document.getElementById('stateBadge');
             const scanBtn = document.getElementById('scanBtn');
@@ -491,8 +492,11 @@ HTML_PAGE = """
                         setPhase('IDLE');
                     } else if (data.status === 'ERROR') {
                         resDiv.innerText = 'Roboter: ' + data.robot;
-                    } else if (data.partial) {
-                        resDiv.innerText = `Höre: ${data.partial}...`;
+                    } else if (data.status === 'PARTIAL' && isDrawing) {
+                        const preview = document.createElement('output');
+                        preview.textContent = data.partial ? `Höre: ${data.partial}...` : '';
+                        resDiv.replaceChildren(preview);
+                        setTimeout(() => preview.remove(), 2000);
                     }
                 };
             } catch (err) {
@@ -700,20 +704,23 @@ def audio_stream(ws):
         if audio_round != round_id:
             recognizer.Reset()
             audio_round = round_id
+            last_partial = ''
         is_final = recognizer.AcceptWaveform(data)
         if is_final:
             text = json.loads(recognizer.Result()).get('text', '').strip()
         else:
             text = json.loads(recognizer.PartialResult()).get('partial', '').strip()
 
-        if not text:
-            continue
-
         correct = text_enthaelt_wort(text, ziel_woerter)
-        if not correct and not is_final:
-            ws.send(json.dumps({'status': 'PARTIAL', 'partial': text}))
+        listed_guess = is_final and any(normalisieren(w) in ALL_NORM_KEYWORDS for w in text.split())
+        if not correct and not listed_guess:
+            partial = '' if is_final else text
+            if partial != last_partial:
+                ws.send(json.dumps({'status': 'PARTIAL', 'partial': partial}))
+                last_partial = partial
             continue
 
+        last_partial = ''
         command = 'TRUE' if correct else 'FALSE'
         guess = normalisieren(text)
         if side:

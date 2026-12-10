@@ -74,13 +74,16 @@ class LocalController:
 
 
 class ScriptedSpeech:
-    """Deterministische Vosk-Ergebnisse für zwei über den WebSocket gesendete Audio-Pakete."""
+    """Liefert pro Testpaket das angegebene Zwischen- oder Endergebnis."""
     def Reset(self):
         pass
 
     def AcceptWaveform(self, data):
-        self.word = {b'first': 'katze', b'second': 'quadrat'}[data]
-        return True
+        kind, self.word = data.decode().split(':', 1)
+        return kind == 'final'
+
+    def PartialResult(self):
+        return json.dumps({'partial': self.word})
 
     def Result(self):
         return json.dumps({'text': self.word})
@@ -104,6 +107,7 @@ class IntegrationTests(unittest.TestCase):
             stack.enter_context(patch.dict(web.CONFIG, roboter='127.0.0.1', port=cards.server.getsockname()[1],
                                           nicht_senden=False))
             stack.enter_context(patch.dict(web.GAME_STATE))
+            stack.enter_context(patch.object(web, 'ALL_NORM_KEYWORDS', set(web.vokabular())))
             stack.enter_context(patch.object(web.vosk, 'KaldiRecognizer', return_value=ScriptedSpeech()))
             http = web.app.test_client()
             stack.enter_context(patch('sys.argv', ['02_zeichnen.py', '--karte']))
@@ -124,13 +128,19 @@ class IntegrationTests(unittest.TestCase):
             self.assertTrue(controller.contact.wait(4))
             self.assertEqual(http.get('/round_status').json['robot'], 'BUSY')
             ws.send('SEITE links')
-            ws.send(b'first')
-            self.assertEqual(json.loads(ws.receive(timeout=3))['status'], 'FALSE')
+            for packet, preview in [(b'partial:ich bin', 'ich bin'), (b'partial:', ''),
+                                    (b'partial:ich bin', 'ich bin'), (b'final:ich bin', '')]:
+                ws.send(packet)
+                self.assertEqual(json.loads(ws.receive(timeout=3)), {'status': 'PARTIAL', 'partial': preview})
+            ws.send(b'final:hausaufgaben')
+            ws.send(b'final:eine katze')
+            guess = json.loads(ws.receive(timeout=3))
+            self.assertEqual((guess['status'], guess['word']), ('FALSE', 'eine katze'))
             controller.allow_contact.set()
             self.assertTrue(controller.restored.wait(4))
 
             ws.send('SEITE rechts')
-            ws.send(b'second')
+            ws.send(b'final:quadrat')
             self.assertEqual(json.loads(ws.receive(timeout=3))['status'], 'TRUE')
             controller.allow_restore.set()
             controller.worker.result(timeout=5)
