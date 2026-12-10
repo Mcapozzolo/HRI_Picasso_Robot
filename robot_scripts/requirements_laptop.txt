@@ -5,3 +5,7 @@ torch
 transformers
 sentencepiece
 protobuf
+flask
+flask-sock
+vosk
+cryptography

@@ -37,6 +37,7 @@ from math import radians
 
 import picasso_config as cfg
 from picasso_robot import PicassoRobot
+from game_gestures import home_gesture
 
 # ====================================================================== #
 # EINSTELLUNGEN
@@ -149,16 +150,13 @@ def pen_over_drawing(robot):
     return status
 
 
-def grab_pen(robot, home):
+def grab_pen(robot):
     """Stift aus dem Halter holen - wie am Pendant manuell erprobt:
     Vorposition anfahren, dann als LETZTE Bewegung nur den Elbow drehen.
     Dabei senkt sich der Greifer fast senkrecht auf den Stift und richtet
     sich gleichzeitig senkrecht auf, so kippt der Stift nicht um."""
     pre = [radians(a) for a in PEN_PRE_JOINTS_DEG]
     grab = [radians(a) for a in PEN_GRAB_JOINTS_DEG]
-
-    print('1/6 Grundstellung')
-    robot.move_joints(home, v=SPEED_TRAVEL)
 
     print('2/6 Greifer öffnen')
     robot.set_gripper(GRIPPER_OPEN)
@@ -201,12 +199,14 @@ def main():
     args = parser.parse_args(argv)
 
     with PicassoRobot(robot_ip=args.ip, dry_run=args.dry_run, node_name='grab_pen') as robot:
+        robot.move_joints(cfg.HOME_JOINTS, v=SPEED_TRAVEL)
+        home_gesture(robot, greeting=True)
         if PEN_FROM_HAND and HANDOVER_AT == 'zeichnung':
             pen_over_drawing(robot)
         elif PEN_FROM_HAND:
             pen_at_home(robot)
         else:
-            grab_pen(robot, cfg.HOME_JOINTS)
+            grab_pen(robot)
 
 
 if __name__ == '__main__':

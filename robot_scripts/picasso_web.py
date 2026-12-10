@@ -222,7 +222,8 @@ def sende_an_roboter(nachricht):
             s.sendall((nachricht + '\n').encode('utf-8'))
             s.settimeout(3.0)
             antwort = s.recv(256).decode('utf-8', 'replace').strip()
-            print(f'  [Roboter] {nachricht} -> {antwort}')
+            if nachricht != 'STATUS':
+                print(f'  [Roboter] {nachricht} -> {antwort}')
             return antwort
     except OSError as e:
         print(f'  [Roboter-Fehler] {nachricht}: {e}')
@@ -244,6 +245,7 @@ VOSK_MODEL = None
 
 STATE_LOCK = threading.Lock()
 GAME_STATE = {
+    'round_id': 0,
     'mode': 'IDLE',          # 'IDLE' | 'DRAWING'
     'target_form': None,     # z. B. 'gluehbirne'
     'target_words': set(),   # z. B. {'GLUEHBIRNE', 'GLUEHLAMPE', 'LAMPE'}
@@ -252,14 +254,15 @@ GAME_STATE = {
 
 def starte_runde(form):
     """Sendet START <form> an den Roboter und aktiviert die Spracherkennung."""
-    antwort = sende_an_roboter(f'START {form}')
-    if antwort.startswith('OK'):
-        with STATE_LOCK:
+    with STATE_LOCK:
+        antwort = sende_an_roboter(f'START {form}')
+        if antwort.startswith('OK'):
+            GAME_STATE['round_id'] += 1
             GAME_STATE['mode'] = 'DRAWING'
             GAME_STATE['target_form'] = form
             GAME_STATE['target_words'] = ziel_schluesselwoerter(form, VOC)
-        return True, antwort
-    return False, antwort
+            return True, antwort
+        return False, antwort
 
 
 HTML_PAGE = """
@@ -341,6 +344,12 @@ HTML_PAGE = """
         <!-- Rechte Karte: Spracherkennung -->
         <div class="card">
             <h2>2. Spracherkennung (während Zeichnung)</h2>
+            <label for="playerSide">Wer rät?</label>
+            <select id="playerSide" onchange="sendPlayerSide()">
+                <option value="gruppe">Gruppe / unbekannt</option>
+                <option value="links">Spieler links</option>
+                <option value="rechts">Spieler rechts</option>
+            </select>
             <div id="voiceStatus">Mikrofon wartet auf Start der Zeichnung ...</div>
             <div id="voiceResult"></div>
 
@@ -356,6 +365,29 @@ HTML_PAGE = """
         let ws = null;
         let devicesReady = false;
         let isDrawing = false;
+        let phaseVersion = 0;
+
+        async function waitForIdle(version) {
+            while (version === phaseVersion) {
+                await new Promise(resolve => setTimeout(resolve, 800));
+                if (version !== phaseVersion) return;
+                try {
+                    const response = await fetch('/round_status', {cache: 'no-store'});
+                    const {robot} = await response.json();
+                    if (version === phaseVersion && (robot === 'IDLE' || (robot === 'OK TEST' && !isDrawing))) {
+                        setPhase('IDLE', 'Bereit für die nächste Karte');
+                    }
+                } catch (error) {
+                    if (version === phaseVersion) document.getElementById('voiceStatus').innerText = 'Warte auf Roboterstatus …';
+                }
+            }
+        }
+
+        function sendPlayerSide() {
+            if (ws && ws.readyState === WebSocket.OPEN) {
+                ws.send('SEITE ' + document.getElementById('playerSide').value);
+            }
+        }
 
         function addLog(msg) {
             const log = document.getElementById('log');
@@ -364,6 +396,7 @@ HTML_PAGE = """
         }
 
         function setPhase(phase, text) {
+            phaseVersion++;
             const badge = document.getElementById('stateBadge');
             const scanBtn = document.getElementById('scanBtn');
             const manualBtn = document.getElementById('manualBtn');
@@ -378,14 +411,14 @@ HTML_PAGE = """
                 manualBtn.disabled = true;
                 stopBtn.disabled = false;
                 voiceStatus.innerText = '🎙️ Mikrofon AKTIV – Rate das gezeichnete Wort!';
-            } else if (phase === 'WIN') {
+            } else if (phase === 'WIN' || phase === 'STOPPING') {
                 isDrawing = false;
                 badge.className = 'badge badge-win';
                 badge.innerText = text || 'Erraten! Roboter macht Siegespose!';
-                scanBtn.disabled = !devicesReady;
-                manualBtn.disabled = !devicesReady;
-                stopBtn.disabled = true;
-                voiceStatus.innerText = 'Mikrofon pausiert. Bereit für die nächste Karte!';
+                scanBtn.disabled = true;
+                manualBtn.disabled = true;
+                stopBtn.disabled = phase === 'STOPPING';
+                voiceStatus.innerText = 'Mikrofon pausiert. Warte auf die Warteposition.';
             } else {
                 isDrawing = false;
                 badge.className = 'badge badge-idle';
@@ -395,6 +428,7 @@ HTML_PAGE = """
                 stopBtn.disabled = true;
                 voiceStatus.innerText = 'Mikrofon pausiert (startet automatisch beim Zeichnen).';
             }
+            if (phase !== 'IDLE') waitForIdle(phaseVersion);
         }
 
         async function initDevices() {
@@ -414,6 +448,7 @@ HTML_PAGE = """
                 ws = new WebSocket(`${protocol}//${window.location.host}/audio?rate=${actualRate}`);
 
                 ws.onopen = () => {
+                    sendPlayerSide();
                     const source = audioCtx.createMediaStreamSource(audioStream);
                     const processor = audioCtx.createScriptProcessor(4096, 1, 1);
                     source.connect(processor);
@@ -452,6 +487,8 @@ HTML_PAGE = """
                         resDiv.innerText = 'Roboter ist bereits fertig.';
                         addLog('Roboter meldete IDLE (Zeichnung war schon beendet).');
                         setPhase('IDLE');
+                    } else if (data.status === 'ERROR') {
+                        resDiv.innerText = 'Roboter: ' + data.robot;
                     } else if (data.partial) {
                         resDiv.innerText = `Höre: ${data.partial}...`;
                     }
@@ -532,12 +569,18 @@ HTML_PAGE = """
             const res = await fetch('/stop', { method: 'POST' });
             const data = await res.json();
             addLog(`STOP gesendet -> Roboter: ${data.robot}`);
-            setPhase('IDLE', 'Abgebrochen – Bereit für nächste Karte');
+            if (data.robot.startsWith('OK')) {
+                setPhase('STOPPING', 'Abbruch – Roboter kehrt zur Warteposition zurück');
+            } else if (data.robot === 'IDLE') {
+                setPhase('IDLE');
+            } else {
+                document.getElementById('voiceStatus').innerText = 'Abbruch ausstehend: ' + data.robot;
+            }
         }
 
         // Leertaste zum Scannen (wenn bereit)
         window.addEventListener('keydown', (e) => {
-            if (e.code === 'Space' && devicesReady && !isDrawing && document.activeElement.tagName !== 'SELECT') {
+            if (e.code === 'Space' && !document.getElementById('scanBtn').disabled && document.activeElement.tagName !== 'SELECT') {
                 e.preventDefault();
                 scanCard();
             }
@@ -606,10 +649,22 @@ def start_word():
 @app.route('/stop', methods=['POST'])
 def stop_round():
     with STATE_LOCK:
-        GAME_STATE['mode'] = 'IDLE'
-        GAME_STATE['target_form'] = None
-        GAME_STATE['target_words'] = set()
-    reply = sende_an_roboter('STOP')
+        reply = sende_an_roboter('STOP')
+        if reply == 'IDLE' or reply.startswith('OK'):
+            GAME_STATE['mode'] = 'IDLE'
+            GAME_STATE['target_form'] = None
+            GAME_STATE['target_words'] = set()
+    return jsonify({'robot': reply})
+
+
+@app.route('/round_status')
+def round_status():
+    with STATE_LOCK:
+        reply = sende_an_roboter('STATUS')
+        if reply == 'IDLE':
+            GAME_STATE['mode'] = 'IDLE'
+            GAME_STATE['target_form'] = None
+            GAME_STATE['target_words'] = set()
     return jsonify({'robot': reply})
 
 
@@ -617,14 +672,22 @@ def stop_round():
 def audio_stream(ws):
     rate = int(request.args.get('rate', 16000))
     recognizer = vosk.KaldiRecognizer(VOSK_MODEL, rate)
+    side = None
+    audio_round = None
     print(f'Audio-WebSocket verbunden ({rate} Hz).')
 
     while True:
         data = ws.receive()
         if data is None:
             break
+        if isinstance(data, str):
+            if data in ('SEITE gruppe', 'SEITE links', 'SEITE rechts'):
+                side = {'SEITE links': 'links', 'SEITE rechts': 'rechts'}.get(data)
+                recognizer.Reset()
+            continue
 
         with STATE_LOCK:
+            round_id = GAME_STATE['round_id']
             aktiv = (GAME_STATE['mode'] == 'DRAWING')
             ziel_form = GAME_STATE['target_form']
             ziel_woerter = set(GAME_STATE['target_words'])
@@ -632,6 +695,9 @@ def audio_stream(ws):
         if not aktiv:
             continue
 
+        if audio_round != round_id:
+            recognizer.Reset()
+            audio_round = round_id
         is_final = recognizer.AcceptWaveform(data)
         if is_final:
             text = json.loads(recognizer.Result()).get('text', '').strip()
@@ -641,39 +707,30 @@ def audio_stream(ws):
         if not text:
             continue
 
-        # 1) Prüfen, ob das AKTUELL gezeichnete Wort erkannt wurde -> TRUE
-        if text_enthaelt_wort(text, ziel_woerter):
-            print(f'TREFFER (TRUE) erkannt: "{text}" für "{ziel_form}"')
-            robot_reply = sende_an_roboter(f'TRUE {normalisieren(text)}')
-            with STATE_LOCK:
+        correct = text_enthaelt_wort(text, ziel_woerter)
+        if not correct and not is_final:
+            ws.send(json.dumps({'status': 'PARTIAL', 'partial': text}))
+            continue
+
+        command = 'TRUE' if correct else 'FALSE'
+        guess = normalisieren(text)
+        if side:
+            guess = f'@{side} {guess}'
+        with STATE_LOCK:
+            if GAME_STATE['mode'] != 'DRAWING' or GAME_STATE['round_id'] != round_id:
+                continue
+            reply = sende_an_roboter(f'{command} {guess}')
+            if reply == 'IDLE' or (correct and reply.startswith('OK')):
                 GAME_STATE['mode'] = 'IDLE'
                 GAME_STATE['target_form'] = None
                 GAME_STATE['target_words'] = set()
-            recognizer.Reset()
-
-            if robot_reply == 'IDLE':
-                ws.send(json.dumps({'status': 'ROBOT_IDLE'}))
-            else:
-                ws.send(json.dumps({
-                    'status': 'TRUE',
-                    'word': text,
-                    'target': ziel_form,
-                    'robot': robot_reply
-                }))
-            continue
-
-        # 2) Bei abgeschlossener Äusserung (oder falschem Keyword) -> FALSE an Roboter senden
-        if is_final:
-            print(f'Falsch geraten (FALSE): "{text}"')
-            robot_reply = sende_an_roboter(f'FALSE {normalisieren(text)}')
-            if robot_reply == 'IDLE':
-                with STATE_LOCK:
-                    GAME_STATE['mode'] = 'IDLE'
-                ws.send(json.dumps({'status': 'ROBOT_IDLE'}))
-            else:
-                ws.send(json.dumps({'status': 'FALSE', 'word': text, 'robot': robot_reply}))
+                recognizer.Reset()
+        if reply == 'IDLE':
+            ws.send(json.dumps({'status': 'ROBOT_IDLE'}))
+        elif reply.startswith('OK'):
+            ws.send(json.dumps({'status': command, 'word': text, 'target': ziel_form, 'robot': reply}))
         else:
-            ws.send(json.dumps({'status': 'PARTIAL', 'partial': text}))
+            ws.send(json.dumps({'status': 'ERROR', 'robot': reply}))
 
 
 def main():

@@ -6,6 +6,11 @@ Starten:
     cd /root/catkin_ws/src/ur-lab/src
     python3 02_zeichnen.py --karte          # wartet auf picasso_web.py (Port 5005)
     python3 02_zeichnen.py --karte --dry-run
+
+Spielerseite im Web-Interface auswählen. Für lokale Reaktionen mit Stift die
+Gestenposition am Aufbau einlernen (picasso_config.GESTURE_JOINTS_DEG).
+Der Roboter verbindet sich für Wegpunktbestätigungen zurück zum Zeichenrechner
+(dynamischer TCP-Port; im ROS-Container ein vom Roboter erreichbares Netz verwenden).
 """
 
 import argparse
@@ -13,11 +18,13 @@ import math
 import select
 import socket
 import sys
-import time
 
 import picasso_config as cfg
 import shapes
 from picasso_robot import PicassoRobot
+from game_gestures import (DrawingRound, gesture_anchor, home_gesture, reaction_joints,
+                           receive_events, split_guess, victory_offsets)
+from game_motion import drawing_motion
 
 HOEHE_START = 0.08
 HOEHE_MAX_STEP = 20
@@ -128,90 +135,35 @@ def stroke_pause():
 # URScript-Programme (Zeichnen, Sicheres Abheben, Siegespose)
 # ---------------------------------------------------------------------- #
 
-def build_draw_program(groups, draw_dz):
-    strokes = [s for g in groups for s in g]
-    z_down = draw_dz - cfg.PEN_PRESS
-    z_lift = draw_dz + cfg.PEN_LIFT
-    z_wait = draw_dz + cfg.WAIT_LIFT
-
-    points = [to_offset(x, y) for s in strokes for x, y in s]
-    lines = ['base = get_forward_kin({})'.format(_q())]
-
-    checked = set()
-    for dx, dy in points:
-        for z in (z_down, z_lift):
-            key = (round(dx, 4), round(dy, 4), round(z, 4))
-            if key in checked:
-                continue
-            checked.add(key)
-            lines += [
-                'if not is_within_safety_limits({}):'.format(pose_expr(dx, dy, z)),
-                '  popup("Nicht erreichbar: x={:+.0f} y={:+.0f} z={:+.0f} mm", "PicassoBot", False, True)'
-                .format(dx * 1000, dy * 1000, z * 1000),
-                '  halt',
-                'end'
-            ]
-
-    a_draw = 0.3
-    pause_on, pause_s = stroke_pause()
-    for gi, group in enumerate(groups):
-        if pause_on and gi > 0:
-            lines.append('sleep({})'.format(pause_s))
-        for stroke in group:
-            lines += _stroke_lines(stroke, z_down, z_lift, a_draw)
-
-    lines.append('movel({}, a=0.5, v={})'.format(pose_expr(*cfg.DRAW_SHIFT, z_wait), cfg.SPEED_PEN_UP))
+def preflight_checks(groups, draw_dz, anchor):
+    """Prüft Zeichenpunkte und lokale Gestenziele im Controller vor dem ersten Strich."""
+    points = {point for group in groups for stroke in group for point in stroke}
+    targets = [pose_expr(x, y, z) for x, y in sorted(points)
+               for z in (draw_dz - cfg.PEN_PRESS, draw_dz + cfg.PEN_LIFT)]
+    targets.append(pose_expr(*cfg.DRAW_SHIFT, draw_dz + cfg.WAIT_LIFT))
+    if anchor is not None:
+        joints = {tuple(anchor)}
+        for side in ('links', 'rechts'):
+            for command in ('TRUE', 'FALSE'):
+                joints.update(tuple(q) for q in reaction_joints(anchor, command, side))
+        for q in sorted(joints):
+            targets.append('[{}]'.format(_fmt(*q)))
+    wait_pose = pose_expr(*cfg.DRAW_SHIFT, draw_dz + cfg.WAIT_LIFT)
+    lines = [f'if pose_dist(get_actual_tcp_pose(), {wait_pose}) > 0.003:',
+             '  socket_send_line("NOT_AT_WAIT", "game")', '  halt', 'end']
+    for target in targets:
+        lines.extend([f'if not is_within_safety_limits({target}):',
+                      '  socket_send_line("LIMIT", "game")', '  halt', 'end'])
     return lines
 
 
-def _stroke_lines(stroke, z_down, z_lift, a_draw):
-    pts = [to_offset(x, y) for x, y in stroke]
-    sx, sy = pts[0]
-    ex, ey = pts[-1]
-    lines = [
-        'movel({}, a=0.5, v={})'.format(pose_expr(sx, sy, z_lift), cfg.SPEED_PEN_UP),
-        'movel({}, a={}, v={})'.format(pose_expr(sx, sy, z_down), a_draw, cfg.SPEED_APPROACH)
-    ]
-    for dx, dy in pts[1:]:
-        lines.append('movel({}, a={}, v={})'.format(pose_expr(dx, dy, z_down), a_draw, cfg.SPEED_DRAW))
-    lines.append('movel({}, a=0.5, v={})'.format(pose_expr(ex, ey, z_lift), cfg.SPEED_APPROACH))
-    return lines
-
-
-def build_safe_lift_program(draw_dz):
-    """Hebt den Stift nach einem Stopp erst senkrecht vom Papier ab
-    und fährt danach sicher zur Warteposition."""
-    z_wait = draw_dz + cfg.WAIT_LIFT
-    return [
-        'base = get_forward_kin({})'.format(_q()),
-        'p_up = get_actual_tcp_pose()',
-        'z_target = base[2] + {:.5f}'.format(z_wait),
-        'if p_up[2] < z_target:',
-        '  p_up[2] = z_target',
-        'end',
-        'movel(p_up, a=0.5, v={})'.format(cfg.SPEED_PEN_UP),
-        'movel({}, a=0.5, v={})'.format(pose_expr(*cfg.DRAW_SHIFT, z_wait), cfg.SPEED_PEN_UP),
-    ]
-
-
-def build_victory_program():
-    """Italienische Geste: Greifer kippt Richtung Zuschauer und nickt hoch/runter.
-    Nur Wrist 1 bewegt sich, darum gibt es keine Reichweitenprobleme."""
-    point = cfg.GESTURE_POINT_DEG
-    nod = cfg.GESTURE_NOD_DEG
-    v, a = cfg.GESTURE_SPEED, 2.0
-    lines = ['q = get_actual_joint_positions()']
-
-    def wrist1(deg_offset):
-        return ('movej([q[0], q[1], q[2], q[3] + d2r({}), q[4], q[5]], a={}, v={})'
-                .format(deg_offset, a, v))
-
-    lines.append(wrist1(point))
-    for _ in range(cfg.GESTURE_REPEAT):
-        lines.append(wrist1(point - nod))   # Schnabel hoch
-        lines.append(wrist1(point + nod))   # Schnabel runter
-    lines.append(wrist1(point))
-    lines.append('movej(q, a={}, v={})'.format(a, v))  # zurück
+def victory_checks():
+    """Alle Handgelenkziele der Publikumsgeste relativ zur gemessenen Stellung prüfen."""
+    lines = ['victory_q = get_actual_joint_positions()']
+    for offset in dict.fromkeys(victory_offsets()):
+        target = f'[victory_q[0], victory_q[1], victory_q[2], victory_q[3] + d2r({offset}), victory_q[4], victory_q[5]]'
+        lines.extend([f'if not is_within_safety_limits({target}):',
+                      '  socket_send_line("LIMIT", "game")', '  halt', 'end'])
     return lines
 
 
@@ -220,11 +172,11 @@ def build_victory_program():
 # ---------------------------------------------------------------------- #
 
 class KartenEmpfang:
-    def __init__(self, port):
+    def __init__(self, port, host='0.0.0.0'):
         self.port = port
         self.server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.server.bind(('0.0.0.0', port))
+        self.server.bind((host, port))
         self.server.listen(5)
 
     def close(self):
@@ -234,7 +186,8 @@ class KartenEmpfang:
         conn, addr = self.server.accept()
         conn.settimeout(3.0)
         try:
-            raw = conn.recv(256).decode('utf-8', 'replace').strip()
+            with conn.makefile('rb') as reader:
+                raw = reader.readline(256).decode('utf-8', 'replace').strip()
             return conn, addr, raw
         except OSError:
             conn.close()
@@ -271,8 +224,7 @@ class KartenEmpfang:
                 cmd = parts[0].upper() if parts else ''
                 arg = parts[1].strip().lower() if len(parts) > 1 else ''
 
-                # Alte TRUE/FALSE/STOP-Nachrichten im Leerlauf abweisen -> Laptop geht auf IDLE
-                if cmd in ('TRUE', 'FALSE', 'STOP'):
+                if cmd in ('STATUS', 'TRUE', 'FALSE', 'STOP'):
                     conn.sendall(b'IDLE\n')
                     continue
 
@@ -285,108 +237,29 @@ class KartenEmpfang:
             finally:
                 conn.close()
 
-    def poll_during_drawing(self, timeout=0.05):
-        """Nicht-blockierend prüfen, ob TRUE / FALSE / STOP eingegangen ist."""
+    def poll_during_drawing(self, accept, timeout=0.05):
         ready, _, _ = select.select([self.server], [], [], timeout)
         if not ready:
-            return None, ''
-        conn, addr, raw = self._read_tcp()
-        if not conn:
-            return None, ''
-        try:
+            return
+        conn, _, raw = self._read_tcp()
+        if conn is None:
+            return
+        with conn:
             parts = raw.split(None, 1)
             cmd = parts[0].upper() if parts else ''
-            arg = parts[1].strip() if len(parts) > 1 else ''
-
-            if cmd == 'TRUE':
-                conn.sendall(b'OK TRUE\n')
-                return 'TRUE', arg
-            if cmd == 'FALSE':
-                conn.sendall(b'OK FALSE\n')
-                return 'FALSE', arg
-            if cmd == 'STOP':
-                conn.sendall(b'OK STOP\n')
-                return 'STOP', arg
-            conn.sendall(b'ERR BUSY\n')
-            return None, ''
-        finally:
-            conn.close()
-
-
-# ---------------------------------------------------------------------- #
-# Zeichnen + Live-Überwachung (TRUE/FALSE)
-# ---------------------------------------------------------------------- #
-
-def monitor_drawing(robot, karte, timeout=600.0, start_timeout=5.0, settle=1.0, tolerance=2e-4):
-    """Überwacht gleichzeitig Roboterbewegung und eingehende TRUE/FALSE-Nachrichten.
-    Rückgabe: 'guessed', 'stopped', 'finished', 'no_move', 'timeout'."""
-    t0 = time.monotonic()
-
-    if robot.dry_run:
-        print('  [DRY-RUN] Simuliere Zeichnen (15 s) – warte auf TRUE/FALSE ...')
-        while time.monotonic() - t0 < 15.0:
-            if karte:
-                cmd, word = karte.poll_during_drawing(timeout=0.1)
-                if cmd == 'TRUE':
-                    print('  [DRY-RUN] TRUE erhalten ("{}") -> STOPP!'.format(word))
-                    return 'guessed'
-                if cmd == 'FALSE':
-                    print('  [DRY-RUN] FALSE erhalten ("{}") -> zeichne weiter.'.format(word))
-                if cmd == 'STOP':
-                    print('  [DRY-RUN] STOP erhalten.')
-                    return 'stopped'
+            if cmd == 'STATUS':
+                reply = 'BUSY'
+            elif cmd in ('TRUE', 'FALSE', 'STOP'):
+                side, word = split_guess(parts[1] if len(parts) > 1 else '')
+                accepted = accept(cmd, side)
+                print('Spielereignis:', cmd, side or 'Gruppe', word, flush=True)
+                reply = 'OK ' + cmd if accepted else 'ERR Runde endet'
             else:
-                time.sleep(0.1)
-        return 'finished'
-
-    def max_diff(a, b):
-        return max(abs(x - y) for x, y in zip(a, b))
-
-    reference = list(robot._joints) if robot._joints else None
-    started = False
-    last = reference
-    still_since = time.monotonic()
-
-    while time.monotonic() - t0 < timeout:
-        # 1) Auf TRUE / FALSE / STOP vom Web-Interface hören
-        if karte:
-            cmd, word = karte.poll_during_drawing(timeout=0.05)
-            if cmd == 'TRUE':
-                print('  >>> RICHTIG ERRATEN (TRUE: "{}")! Stoppe Zeichnung ...'.format(word))
-                robot.stop(deceleration=2.0)
-                time.sleep(0.4)
-                return 'guessed'
-            if cmd == 'FALSE':
-                print('  ... Falsch geraten (FALSE: "{}") -> zeichne weiter.'.format(word))
-            if cmd == 'STOP':
-                print('  >>> Manuell gestoppt (STOP).')
-                robot.stop(deceleration=2.0)
-                time.sleep(0.4)
-                return 'stopped'
-        else:
-            time.sleep(0.05)
-
-        # 2) Roboterbewegung über /joint_states prüfen
-        if robot._joints is None:
-            continue
-        current = list(robot._joints)
-        if not started:
-            if reference is None:
-                reference = current
-            elif max_diff(current, reference) > tolerance:
-                started = True
-                last = current
-                still_since = time.monotonic()
-            elif time.monotonic() - t0 > start_timeout:
-                return 'no_move'
-        else:
-            if max_diff(current, last) > tolerance:
-                last = current
-                still_since = time.monotonic()
-            elif time.monotonic() - still_since >= settle:
-                return 'finished'
-
-    return 'timeout'
+                reply = 'ERR BUSY'
+            try:
+                conn.sendall((reply + '\n').encode('ascii'))
+            except OSError:
+                pass  # Ein verlorener Client beendet die laufende Zeichnung nicht.
 
 
 def choose_shape():
@@ -414,6 +287,7 @@ def go_to_wait(robot, draw_dz):
 
 
 def draw_loop(robot, draw_dz, preset=None, karte=None):
+    anchor = gesture_anchor(robot.dry_run)
     field_report()
     go_to_wait(robot, draw_dz)
     while True:
@@ -431,34 +305,23 @@ def draw_loop(robot, draw_dz, preset=None, karte=None):
         print('Zeichne "{}" ({} Striche, ca. {:.0f} cm Linie) ...'.format(
             name, len(strokes), length_m * 100))
 
+        groups = [[[to_offset(x, y) for x, y in stroke] for stroke in group]
+                  for group in shapes.groups(name)]
+        checks = preflight_checks(groups, draw_dz, anchor)
         pause_on, pause_s = stroke_pause()
-        settle = pause_s + 1.0 if pause_on else 1.0
-
-        # Programm NICHT-BLOCKIEREND starten, damit wir auf TRUE/FALSE hören können
-        robot.run_program(build_draw_program(shapes.groups(name), draw_dz),
-                          name='zeichne', wait=False)
-
-        outcome = monitor_drawing(robot, karte, timeout=600.0, settle=settle)
-
-        if outcome == 'guessed':
-            print('Hebe Stift sicher ab und starte Siegespose ...')
-            robot.run_program(build_safe_lift_program(draw_dz), name='abheben', timeout=30)
-            robot.run_program(build_victory_program(), name='siegespose', timeout=60)
-        elif outcome == 'stopped':
-            print('Hebe Stift ab und kehre zur Warteposition zurück.')
-            robot.run_program(build_safe_lift_program(draw_dz), name='abheben', timeout=30)
-        elif outcome == 'finished':
-            print('Fertig gezeichnet (kein TRUE während der Zeichnung).')
-        elif outcome == 'no_move':
-            print('  Roboter hat sich nicht bewegt. Meldung auf dem Pendant prüfen.')
-        else:
-            print('  Timeout beim Zeichnen.')
+        with receive_events(karte) as events:
+            with drawing_motion(robot, checks, victory_checks(), draw_dz, bool(karte)) as send:
+                game = DrawingRound(send, events, anchor, draw_dz)
+                result = game.play(groups, pause_s if pause_on else 0)
+        print({'guessed': 'Richtig geraten.', 'finished': 'Fertig gezeichnet.',
+               'stopped': 'Runde abgebrochen.'}[result])
 
         if robot.dry_run and not karte:
             break
 
     print('Zurück in die Grundstellung.')
     robot.move_joints(cfg.HOME_JOINTS, v=cfg.SPEED_TRAVEL)
+    home_gesture(robot, greeting=False)
 
 
 def calibrate_height(robot):

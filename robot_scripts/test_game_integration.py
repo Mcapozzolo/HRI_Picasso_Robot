@@ -1,0 +1,164 @@
+"""Integration über Loopback. Benötigt requirements_laptop.txt, keine Roboterhardware."""
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+import importlib
+import json
+import os
+import re
+import socket
+import threading
+import unittest
+from unittest.mock import Mock, patch
+
+import picasso_config as cfg
+import picasso_web as web
+from game_motion import Move, drawing_motion
+from simple_websocket import Client
+from werkzeug.serving import make_server
+
+drawing = importlib.import_module('02_zeichnen')
+
+
+class LocalController:
+    """Spricht das Bestätigungsprotokoll; TCP und Gelenke werden nur im Speicher simuliert."""
+    dry_run = False
+
+    def __init__(self, pool):
+        self.pool = pool
+        self.socket_ur = Mock()
+        self.socket_ur.getsockname.return_value = self.socket_ur.getpeername.return_value = ('127.0.0.1', 0)
+        self.moves = []
+        self.stop = Mock()
+        self.move_joints = Mock()
+        self.move_joints_offset = Mock()
+        self.contact = threading.Event()
+        self.allow_contact = threading.Event()
+        self.restored = threading.Event()
+        self.allow_restore = threading.Event()
+        self.drop_ack = False
+
+    def run_program(self, lines, name, wait):
+        script = '\n'.join(lines)
+        port = int(re.search(r'socket_open\("127.0.0.1", (\d+)', script)[1])
+        token = re.search(r'socket_send_line\("([a-f0-9]{32})"', script)[1]
+        self.worker = self.pool.submit(self.serve, port, token)
+
+    def serve(self, port, token):
+        saved = position = None
+        with socket.create_connection(('127.0.0.1', port), 4) as link, link.makefile('rb') as reader:
+            link.sendall((token + '\nREADY\n').encode())
+            for line in reader:
+                values = [float(v) for v in line.decode().strip()[1:-1].split(',')]
+                assert len(values) == 7
+                op = Move(values[0])
+                self.moves.append((op, values[1:]))
+                if self.drop_ack:
+                    return
+                if op == Move.POINT:
+                    position = tuple(values[1:4])
+                    if not self.contact.is_set() and abs(position[2] - (cfg.DRAW_DZ - cfg.PEN_PRESS)) < 1e-8:
+                        self.contact.set()
+                        assert self.allow_contact.wait(5)
+                elif op == Move.SAVE_AND_LIFT:
+                    saved = position
+                elif op == Move.RESTORE:
+                    assert saved is not None
+                    position = saved
+                    self.restored.set()
+                    assert self.allow_restore.wait(5)
+                elif op == Move.END:
+                    link.sendall(b'DONE\n')
+                    return
+                link.sendall(b'OK\n')
+
+
+class ScriptedSpeech:
+    """Deterministische Vosk-Ergebnisse für zwei über den WebSocket gesendete Audio-Pakete."""
+    def Reset(self):
+        pass
+
+    def AcceptWaveform(self, data):
+        self.word = {b'first': 'katze', b'second': 'quadrat'}[data]
+        return True
+
+    def Result(self):
+        return json.dumps({'text': self.word})
+
+
+class IntegrationTests(unittest.TestCase):
+    def test_web_to_controller_wrong_resume_correct_next_round(self):
+        with ExitStack() as stack:
+            pool = stack.enter_context(ThreadPoolExecutor(max_workers=3))
+            controller = LocalController(pool)
+            stack.callback(controller.allow_restore.set)
+            stack.callback(controller.allow_contact.set)
+            cards = drawing.KartenEmpfang(0, host='127.0.0.1')
+            stack.callback(cards.close)
+            read_fd, write_fd = os.pipe()
+            stdin = stack.enter_context(os.fdopen(read_fd))
+            finish = stack.enter_context(os.fdopen(write_fd, 'w', buffering=1))
+            stack.enter_context(patch('sys.stdin', stdin))
+            stack.enter_context(patch.object(drawing, 'home_gesture'))
+            stack.enter_context(patch.object(cfg, 'GESTURE_JOINTS_DEG', [22, -60, 66, -87, -88, 110]))
+            stack.enter_context(patch.dict(web.CONFIG, roboter='127.0.0.1', port=cards.server.getsockname()[1],
+                                          nicht_senden=False))
+            stack.enter_context(patch.dict(web.GAME_STATE))
+            stack.enter_context(patch.object(web.vosk, 'KaldiRecognizer', return_value=ScriptedSpeech()))
+            http = web.app.test_client()
+            game = pool.submit(drawing.draw_loop, controller, cfg.DRAW_DZ, None, cards)
+            stack.callback(lambda: finish.write('q\n'))
+
+            server = make_server('127.0.0.1', 0, web.app, threaded=True)
+            pool.submit(server.serve_forever)
+            stack.callback(server.server_close)
+            stack.callback(server.shutdown)
+            ws = Client.connect(f'ws://127.0.0.1:{server.server_port}/audio?rate=16000')
+            stack.callback(ws.close)
+
+            self.assertIn(b'playerSide', http.get('/').data)
+            self.assertTrue(http.post('/start_word', json={'form': 'quadrat'}).json['started'])
+            self.assertTrue(controller.contact.wait(4))
+            self.assertEqual(http.get('/round_status').json['robot'], 'BUSY')
+            ws.send('SEITE links')
+            ws.send(b'first')
+            self.assertEqual(json.loads(ws.receive(timeout=3))['status'], 'FALSE')
+            controller.allow_contact.set()
+            self.assertTrue(controller.restored.wait(4))
+
+            ws.send('SEITE rechts')
+            ws.send(b'second')
+            self.assertEqual(json.loads(ws.receive(timeout=3))['status'], 'TRUE')
+            controller.allow_restore.set()
+            controller.worker.result(timeout=5)
+            ops = [op for op, _ in controller.moves]
+            self.assertEqual(ops.count(Move.RESTORE), 1)
+            self.assertEqual(ops.count(Move.SAVE_WAIT), 2)
+            self.assertEqual(ops[-2:], [Move.BACK_TO_WAIT, Move.END])
+            self.assertNotIn(Move.VICTORY, ops)
+
+            # Zweite Karte und manueller Abbruch über denselben Empfänger.
+            for _ in range(20):
+                if http.get('/round_status').json['robot'] == 'IDLE':
+                    break
+                threading.Event().wait(0.05)
+            self.assertTrue(http.post('/start_word', json={'form': 'haus'}).json['started'])
+            self.assertEqual(http.post('/stop').json['robot'], 'OK STOP')
+            finish.write('q\n')
+            game.result(timeout=5)
+            controller.stop.assert_not_called()
+
+    def test_lost_ack_aborts_without_further_motion(self):
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            robot = LocalController(pool)
+            robot.drop_ack = True
+            with self.assertRaises(RuntimeError):
+                with drawing_motion(robot, [], [], cfg.DRAW_DZ, False) as send:
+                    send(Move.SAVE_AND_LIFT)
+                    send(Move.RESTORE)
+            self.assertEqual([op for op, _ in robot.moves], [Move.SAVE_AND_LIFT])
+            robot.stop.assert_called_once()
+
+
+if __name__ == '__main__':
+    unittest.main()
