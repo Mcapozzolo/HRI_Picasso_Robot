@@ -98,6 +98,15 @@ class RoundTests(unittest.TestCase):
         self.assertEqual(self.play(), 'finished')
         self.assertTrue(all(op == Move.POINT for op, _ in self.moves))
 
+    def test_accepted_wrong_guess_survives_other_guesses_until_next_waypoint(self):
+        self.assertTrue(self.events.accept('FALSE', 'links'))
+        self.assertTrue(self.events.accept('FALSE', None))
+        self.assertFalse(self.events.accept('FALSE', 'rechts'))
+        self.assertEqual(self.events.take(), ('FALSE', 'links'))
+        self.assertTrue(self.events.accept('FALSE', 'rechts'))
+        self.assertTrue(self.events.accept('STOP', None))
+        self.assertEqual(self.events.take(), ('STOP', None))
+
     def test_stop_and_hit_during_wrong_gesture(self):
         for command, outcome in [('STOP', 'stopped'), ('TRUE', 'guessed')]:
             with self.subTest(command=command):

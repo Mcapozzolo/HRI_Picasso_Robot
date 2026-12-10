@@ -223,8 +223,9 @@ def sende_an_roboter(nachricht):
         with socket.create_connection((CONFIG['roboter'], CONFIG['port']), timeout=3.0) as s:
             s.sendall((nachricht + '\n').encode('utf-8'))
             s.settimeout(3.0)
-            antwort = s.recv(256).decode('utf-8', 'replace').strip()
-            if nachricht != 'STATUS':
+            with s.makefile('rb') as reader:
+                antwort = reader.readline(256).decode('utf-8', 'replace').strip()
+            if nachricht != 'STATUS GESTE':
                 print(f'  [Roboter] {nachricht} -> {antwort}')
             return antwort
     except OSError as e:
@@ -368,6 +369,7 @@ HTML_PAGE = """
         let devicesReady = false;
         let isDrawing = false;
         let phaseVersion = 0;
+        let lastGesture = '';
 
         async function waitForIdle(version) {
             while (version === phaseVersion) {
@@ -375,9 +377,16 @@ HTML_PAGE = """
                 if (version !== phaseVersion) return;
                 try {
                     const response = await fetch('/round_status', {cache: 'no-store'});
-                    const {robot} = await response.json();
-                    if (version === phaseVersion && (robot === 'IDLE' || (robot === 'OK TEST' && !isDrawing))) {
+                    const {robot, gesture} = await response.json();
+                    if (version !== phaseVersion) return;
+                    if (gesture && gesture !== lastGesture) {
+                        addLog(gesture);
+                        lastGesture = gesture;
+                    }
+                    if (robot === 'IDLE' || (robot === 'OK TEST' && !isDrawing)) {
                         setPhase('IDLE', 'Bereit für die nächste Karte');
+                    } else if (robot.startsWith('ERR ')) {
+                        document.getElementById('voiceStatus').innerText = 'Zeichensteuerung: ' + robot;
                     }
                 } catch (error) {
                     if (version === phaseVersion) document.getElementById('voiceStatus').innerText = 'Warte auf Roboterstatus …';
@@ -394,7 +403,7 @@ HTML_PAGE = """
         function addLog(msg) {
             const log = document.getElementById('log');
             const ts = new Date().toLocaleTimeString();
-            log.innerHTML = `[${ts}] ${msg}<br>` + log.innerHTML;
+            log.prepend(document.createTextNode(`[${ts}] ${msg}`), document.createElement('br'));
         }
 
         function setPhase(phase, text) {
@@ -407,6 +416,8 @@ HTML_PAGE = """
             const voiceStatus = document.getElementById('voiceStatus');
 
             if (phase === 'DRAWING') {
+                lastGesture = '';
+                sendPlayerSide();
                 isDrawing = true;
                 badge.className = 'badge badge-drawing';
                 badge.innerText = text || 'Phase 2: Roboter zeichnet – Mikrofon hört zu!';
@@ -492,6 +503,7 @@ HTML_PAGE = """
                         setPhase('IDLE');
                     } else if (data.status === 'ERROR') {
                         resDiv.innerText = 'Roboter: ' + data.robot;
+                        addLog(resDiv.innerText);
                     } else if (data.status === 'PARTIAL' && isDrawing) {
                         const preview = document.createElement('output');
                         preview.textContent = data.partial ? `Höre: ${data.partial}...` : '';
@@ -666,12 +678,12 @@ def stop_round():
 @app.route('/round_status')
 def round_status():
     with STATE_LOCK:
-        reply = sende_an_roboter('STATUS')
+        reply, _, gesture = sende_an_roboter('STATUS GESTE').partition('\t')
         if reply == 'IDLE':
             GAME_STATE['mode'] = 'IDLE'
             GAME_STATE['target_form'] = None
             GAME_STATE['target_words'] = set()
-    return jsonify({'robot': reply})
+    return jsonify({'robot': reply, 'gesture': gesture})
 
 
 @sock.route('/audio')

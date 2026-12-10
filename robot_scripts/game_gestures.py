@@ -48,11 +48,19 @@ class RoundEvents:
         self.ending = False
         self.closed = False
         self.error = None
+        self.shake_feedback = ''
 
     def accept(self, command, side):
         with self.condition:
             if self.closed or (self.ending and command != 'STOP'):
                 return False
+            if command == 'FALSE':
+                if side is None:
+                    return True  # Ein Gruppentipp beansprucht keinen Gestenplatz.
+                if self.pending is not None:
+                    return False
+            elif self.pending and self.pending[0] == 'FALSE':
+                self.shake_feedback = f'Kopfschütteln {self.pending[1]}: durch {command} abgelöst'
             self.ending = command in ('TRUE', 'STOP')
             self.pending = (command, side)
             self.condition.notify_all()
@@ -89,6 +97,7 @@ def receive_events(karte):
 
     thread = None
     if karte:
+        karte.events = events
         thread = threading.Thread(target=read, daemon=True)
         thread.start()
     try:
@@ -112,10 +121,10 @@ def draw_points(points):
 
 
 class DrawingRound:
-    def __init__(self, send, events, anchor, draw_dz, from_wait=None):
+    def __init__(self, send, events, anchor, draw_dz, from_wait=False):
         self.send = send
         self.events = events
-        self.local_reactions = anchor is None and from_wait is None
+        self.local_reactions = anchor is None and not from_wait
         self.from_wait = bool(from_wait)
         self.anchor = None if self.from_wait else anchor
         self.down = draw_dz - cfg.PEN_PRESS
@@ -126,19 +135,26 @@ class DrawingRound:
         self.send(Move.POINT, *cfg.DRAW_SHIFT, self.wait, cfg.SPEED_PEN_UP, 0.5)
 
     def has_directed_gesture(self, side):
-        return side in ('links', 'rechts') and (self.local_reactions or self.from_wait or self.anchor is not None)
+        return side in ('links', 'rechts')
 
     def taught_gesture(self, command, side):
         if self.events.terminal_waiting():
+            if command == 'FALSE':
+                self.events.shake_feedback = f'Kopfschütteln {side}: durch Treffer oder Stopp abgelöst'
             return
         entry = Move.LEFT_ENTER if side == 'links' else Move.RIGHT_ENTER
         if command == 'FALSE':
+            self.events.shake_feedback = f'Kopfschütteln {side}: Blickpose anfahren'
             self.send(entry, 1)
+            self.events.shake_feedback = f'Kopfschütteln {side}: Blickpose erreicht'
+            outcome = 'ausgeführt'
             for direction in falsch_rechts.SCHWENKS:
                 if self.events.terminal_waiting():
+                    outcome = 'durch Treffer oder Stopp unterbrochen'
                     break
                 self.send(Move.TAUGHT_SHAKE, direction)
             self.send(Move.TAUGHT_SHAKE, 0)
+            self.events.shake_feedback = f'Kopfschütteln {side}: {outcome}'
         else:
             self.send(entry)
             for _ in range(richtig_rechts.NICKANZAHL):

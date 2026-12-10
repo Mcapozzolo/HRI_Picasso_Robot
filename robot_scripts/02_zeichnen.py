@@ -177,6 +177,7 @@ def victory_checks():
 class KartenEmpfang:
     def __init__(self, port, host='0.0.0.0'):
         self.port = port
+        self.events = None
         self.server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.server.bind((host, port))
@@ -184,6 +185,11 @@ class KartenEmpfang:
 
     def close(self):
         self.server.close()
+
+    def status_reply(self, raw, state):
+        if raw == 'STATUS GESTE' and self.events and self.events.shake_feedback:
+            return state + '\t' + self.events.shake_feedback
+        return state
 
     def _read_tcp(self):
         conn, addr = self.server.accept()
@@ -228,7 +234,7 @@ class KartenEmpfang:
                 arg = parts[1].strip().lower() if len(parts) > 1 else ''
 
                 if cmd in ('STATUS', 'TRUE', 'FALSE', 'STOP'):
-                    conn.sendall(b'IDLE\n')
+                    conn.sendall((self.status_reply(raw, 'IDLE') + '\n').encode())
                     continue
 
                 word = arg if cmd == 'START' else raw.lower()
@@ -251,16 +257,21 @@ class KartenEmpfang:
             parts = raw.split(None, 1)
             cmd = parts[0].upper() if parts else ''
             if cmd == 'STATUS':
-                reply = 'BUSY'
+                reply = self.status_reply(raw, 'BUSY')
             elif cmd in ('TRUE', 'FALSE', 'STOP'):
                 side, word = split_guess(parts[1] if len(parts) > 1 else '')
                 accepted = accept(cmd, side)
                 print('Spielereignis:', cmd, side or 'Gruppe', word, flush=True)
                 reply = 'OK ' + cmd if accepted else 'ERR Runde endet'
+                if cmd == 'FALSE':
+                    if accepted:
+                        reply += f' {side} vorgemerkt' if side else ' ohne Spielerseite'
+                    else:
+                        reply = 'ERR FALSE nicht vorgemerkt (Tipp ausstehend oder Runde endet)'
             else:
                 reply = 'ERR BUSY'
             try:
-                conn.sendall((reply + '\n').encode('ascii'))
+                conn.sendall((reply + '\n').encode())
             except OSError:
                 pass  # Ein verlorener Client beendet die laufende Zeichnung nicht.
 
@@ -320,7 +331,7 @@ def draw_loop(robot, draw_dz, preset=None, karte=None, from_wait=False):
         pause_on, pause_s = stroke_pause()
         with receive_events(karte) as events:
             with drawing_motion(robot, checks, victory_checks(), draw_dz, bool(karte)) as send:
-                game = DrawingRound(send, events, anchor, draw_dz, from_wait=True if from_wait else None)
+                game = DrawingRound(send, events, anchor, draw_dz, from_wait=from_wait)
                 result = game.play(groups, pause_s if pause_on else 0)
         print({'guessed': 'Richtig geraten.', 'finished': 'Fertig gezeichnet.',
                'stopped': 'Runde abgebrochen.'}[result])

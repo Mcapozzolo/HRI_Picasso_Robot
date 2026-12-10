@@ -91,6 +91,11 @@ class ScriptedSpeech:
 
 class IntegrationTests(unittest.TestCase):
     def test_web_to_controller_wrong_resume_correct_next_round(self):
+        for side in ('links', 'rechts'):
+            with self.subTest(side=side):
+                self.check_wrong_resume_correct(side)
+
+    def check_wrong_resume_correct(self, side):
         with ExitStack() as stack:
             pool = stack.enter_context(ThreadPoolExecutor(max_workers=3))
             controller = LocalController(pool)
@@ -127,7 +132,7 @@ class IntegrationTests(unittest.TestCase):
             self.assertTrue(http.post('/start_word', json={'form': 'quadrat'}).json['started'])
             self.assertTrue(controller.contact.wait(4))
             self.assertEqual(http.get('/round_status').json['robot'], 'BUSY')
-            ws.send('SEITE links')
+            ws.send(f'SEITE {side}')
             for packet, preview in [(b'partial:ich bin', 'ich bin'), (b'partial:', ''),
                                     (b'partial:ich bin', 'ich bin'), (b'final:ich bin', '')]:
                 ws.send(packet)
@@ -136,8 +141,14 @@ class IntegrationTests(unittest.TestCase):
             ws.send(b'final:eine katze')
             guess = json.loads(ws.receive(timeout=3))
             self.assertEqual((guess['status'], guess['word']), ('FALSE', 'eine katze'))
+            self.assertEqual(guess['robot'], f'OK FALSE {side} vorgemerkt')
+            ws.send('SEITE gruppe')
+            ws.send(b'final:haus')
+            self.assertEqual(json.loads(ws.receive(timeout=3))['robot'], 'OK FALSE ohne Spielerseite')
             controller.allow_contact.set()
             self.assertTrue(controller.restored.wait(4))
+            self.assertEqual(http.get('/round_status').json,
+                             {'robot': 'BUSY', 'gesture': f'Kopfschütteln {side}: ausgeführt'})
 
             ws.send('SEITE rechts')
             ws.send(b'final:quadrat')
@@ -149,7 +160,7 @@ class IntegrationTests(unittest.TestCase):
             self.assertEqual(ops.count(Move.LOCAL_LIFT), 2)
             self.assertNotIn(Move.SAVE_WAIT, ops)
             self.assertNotIn(Move.JOINTS, ops)
-            start = ops.index(Move.LEFT_ENTER)
+            start = ops.index(Move.LEFT_ENTER if side == 'links' else Move.RIGHT_ENTER)
             self.assertEqual(ops[start+1:start+10], [Move.TAUGHT_SHAKE] * 7 + [Move.TAUGHT_LEAVE, Move.RESTORE])
             self.assertEqual(ops[-7:], [Move.RIGHT_ENTER, *([Move.RIGHT_NOD] * 3),
                                         Move.RIGHT_LEAVE, Move.POINT, Move.END])
