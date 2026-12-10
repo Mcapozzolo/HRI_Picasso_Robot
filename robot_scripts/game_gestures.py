@@ -7,7 +7,7 @@ import time
 
 import picasso_config as cfg
 from game_motion import Move
-from robot_poses import gruss, winken
+from robot_poses import gruss, richtig_rechts, winken
 
 
 def home_gesture(robot, greeting):
@@ -32,20 +32,21 @@ def victory_offsets():
     return [point] + [point - nod, point + nod] * cfg.GESTURE_REPEAT + [point]
 
 
-def reaction_joints(anchor, command, side):
+def gaze_joints(anchor, side):
     gaze = list(anchor)
     gaze[0] += math.radians(cfg.LOOK_DEG) * (1 if side == 'links' else -1)
+    return gaze
+
+
+def reaction_joints(anchor, command, side):
+    gaze = gaze_joints(anchor, side)
     yield gaze
-    if command == 'TRUE':
-        nod = gaze.copy()
-        nod[3] += math.radians(cfg.NOD_DEG)
-        yield nod
-    else:
+    if command == 'FALSE':
         for angle in (cfg.SHAKE_DEG, -cfg.SHAKE_DEG):
             shake = gaze.copy()
             shake[4] += math.radians(angle)
             yield shake
-    yield gaze
+        yield gaze
 
 
 def split_guess(argument):
@@ -131,7 +132,8 @@ class DrawingRound:
     def __init__(self, send, events, anchor, draw_dz, from_wait=None):
         self.send = send
         self.events = events
-        self.from_wait = (anchor is None) if from_wait is None else from_wait
+        self.local_reactions = anchor is None and from_wait is None
+        self.from_wait = bool(from_wait)
         self.anchor = None if self.from_wait else anchor
         self.down = draw_dz - cfg.PEN_PRESS
         self.up = draw_dz + cfg.PEN_LIFT
@@ -141,7 +143,39 @@ class DrawingRound:
         self.send(Move.POINT, *cfg.DRAW_SHIFT, self.wait, cfg.SPEED_PEN_UP, 0.5)
 
     def has_directed_gesture(self, side):
-        return side is not None and (self.from_wait or self.anchor is not None)
+        return side is not None and (self.local_reactions or self.from_wait or self.anchor is not None)
+
+    def nod(self, drop):
+        for _ in range(cfg.NOD_REPEAT):
+            if self.events.terminal_waiting():
+                break
+            self.send(Move.NOD, drop)
+
+    def taught_right_gesture(self):
+        if self.events.terminal_waiting():
+            return
+        self.send(Move.RIGHT_ENTER)
+        for _ in range(richtig_rechts.NICKANZAHL):
+            if self.events.terminal_waiting():
+                break
+            self.send(Move.RIGHT_NOD)
+        self.send(Move.RIGHT_LEAVE)
+
+    def local_gesture(self, command, side):
+        if self.events.terminal_waiting():
+            return
+        direction = 1 if side == 'links' else -1
+        look = direction * math.radians(cfg.LOOK_DEG)
+        self.send(Move.LOCAL_TURN, look)
+        if command == 'TRUE':
+            self.nod(cfg.LOCAL_NOD_DROP)
+        else:
+            shake = direction * math.radians(cfg.SHAKE_DEG)
+            for angle in (look + shake, look - shake, look):
+                if self.events.terminal_waiting():
+                    break
+                self.send(Move.LOCAL_TURN, angle)
+        self.send(Move.LOCAL_TURN, 0)
 
     def gesture(self, command, side):
         if self.events.terminal_waiting():
@@ -169,6 +203,8 @@ class DrawingRound:
                     if self.events.terminal_waiting():
                         break
                     self.send(op, *target)
+                if command == 'TRUE':
+                    self.nod(cfg.NOD_DROP)
                 if self.anchor is not None:
                     self.send(Move.JOINTS, *self.anchor)
         if save_wait:
@@ -182,25 +218,37 @@ class DrawingRound:
         if command == 'FALSE' and not self.has_directed_gesture(side):
             return None
 
-        self.send(Move.SAVE_AND_LIFT)
-        self.park()
+        local = self.local_reactions and side is not None and command != 'STOP'
+        self.send(Move.LOCAL_LIFT if local else Move.SAVE_AND_LIFT)
+        if not local:
+            self.park()
         while True:
             command, side = event
+            if local and (command == 'STOP' or (command == 'TRUE' and side is None)):
+                self.park()
+                local = False
             if command == 'STOP':
                 return 'stopped'
-            if command == 'TRUE' or self.has_directed_gesture(side):
+            if command == 'TRUE' and side == 'rechts' and self.has_directed_gesture(side):
+                self.taught_right_gesture()
+            elif local and side is not None:
+                self.local_gesture(command, side)
+            elif command == 'TRUE' or self.has_directed_gesture(side):
                 self.gesture(command, side)
             if command == 'TRUE':
+                if local:
+                    self.park()
                 return 'stopped' if self.events.terminal_waiting() else 'guessed'
             event = self.events.take()
             if event:
                 continue
             if resume:
-                self.send(Move.ABOVE_SAVED)
-                event = self.events.take()
-                if event:
-                    self.park()
-                    continue
+                if not local:
+                    self.send(Move.ABOVE_SAVED)
+                    event = self.events.take()
+                    if event:
+                        self.park()
+                        continue
                 self.send(Move.RESTORE)
             return None
 

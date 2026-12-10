@@ -8,6 +8,7 @@ import time
 import uuid
 
 import picasso_config as cfg
+from robot_poses import richtig_rechts
 
 
 class Move(IntEnum):
@@ -22,6 +23,12 @@ class Move(IntEnum):
     END = 9
     SAVE_VICTORY = 10
     WAIT_OFFSET = 11   # sechs Gelenkwinkel relativ zur gemessenen Wartehaltung
+    NOD = 12           # ab der Blickpose senkrecht absenken und wieder anheben
+    LOCAL_LIFT = 13    # aktuellen Zeichenpunkt merken und direkt darüber abheben
+    LOCAL_TURN = 14    # Drehung um die vertikale Achse durch den angehobenen TCP
+    RIGHT_ENTER = 15   # angehobenen Zeichenpunkt merken und zur eingelernten Startpose
+    RIGHT_NOD = 16     # ein vollständiger Hub zwischen beiden eingelernten Posen
+    RIGHT_LEAVE = 17   # über dieselben Wegpunkte zum angehobenen Zeichenpunkt zurück
 
 
 def controller_program(address, port, token, preflight, victory, draw_dz, wait_checks=()):
@@ -45,6 +52,17 @@ def controller_program(address, port, token, preflight, victory, draw_dz, wait_c
         '  end',
         '  movel(target, a=accel, v=speed, r=0)',
         'end',
+        *richtig_rechts.bahndefinition(*richtig_rechts.messpunkte()),
+        'def rr_require(ok):',
+        '  if not ok:',
+        '    socket_send_line("RIGHT_POSE_LIMIT", "game")',
+        '    halt',
+        '  end',
+        'end',
+        'def rr_move(target, q):',
+        f'  movel(target, a={richtig_rechts.A}, v={richtig_rechts.V}, r=0)',
+        '  rr_require(rr_am_ziel(target, q))',
+        'end',
         'socket_send_line("READY", "game")',
         'while True:',
         '  cmd = socket_read_ascii_float(7, "game", 15)',
@@ -57,13 +75,18 @@ def controller_program(address, port, token, preflight, victory, draw_dz, wait_c
         f'  elif op == {Move.POINT.value}:',
         '    target = pose_add(base, p[cmd[2], cmd[3], cmd[4], 0, 0, 0])',
         '    checked_linear(target, cmd[6], cmd[5])',
-        f'  elif op == {Move.SAVE_AND_LIFT.value}:',
+        f'  elif op == {Move.SAVE_AND_LIFT.value} or op == {Move.LOCAL_LIFT.value}:',
         '    saved = get_actual_tcp_pose()',
         '    above = get_actual_tcp_pose()',
-        '    if above[2] < z_wait:',
-        '      above[2] = z_wait',
+        '    lift_z = z_wait',
+        f'    if op == {Move.LOCAL_LIFT.value}:',
+        f'      lift_z = base[2] + {draw_dz + cfg.REACTION_LIFT:.6f}',
+        '    end',
+        '    if above[2] < lift_z:',
+        '      above[2] = lift_z',
         f'      checked_linear(above, 0.5, {cfg.SPEED_PEN_UP})',
         '    end',
+        '    local_top = get_actual_tcp_pose()',
         f'  elif op == {Move.SAVE_WAIT.value}:',
         '    wait_q = get_actual_joint_positions()',
         *['    ' + line for line in wait_checks],
@@ -77,6 +100,24 @@ def controller_program(address, port, token, preflight, victory, draw_dz, wait_c
         '      halt',
         '    end',
         f'    movej(target_q, a=0.4, v={cfg.SPEED_TRAVEL}, r=0)',
+        '    gaze = get_actual_tcp_pose()',
+        f'  elif op == {Move.LOCAL_TURN.value}:',
+        '    rotated = pose_trans(p[0, 0, 0, 0, 0, cmd[2]], local_top)',
+        '    target = p[local_top[0], local_top[1], local_top[2], rotated[3], rotated[4], rotated[5]]',
+        f'    checked_linear(target, 0.5, {cfg.SPEED_PEN_UP})',
+        '    gaze = get_actual_tcp_pose()',
+        f'  elif op == {Move.NOD.value}:',
+        '    drop = cmd[2]',
+        '    if drop == 0:',
+        f'      drop = {cfg.NOD_DROP}',
+        '    end',
+        '    bottom = pose_add(gaze, p[0, 0, -drop, 0, 0, 0])',
+        f'    if bottom[2] < base[2] + {draw_dz + cfg.PEN_LIFT:.6f}:',
+        '      socket_send_line("LIMIT", "game")',
+        '      halt',
+        '    end',
+        f'    checked_linear(bottom, 0.5, {cfg.SPEED_PEN_UP})',
+        f'    checked_linear(gaze, 0.5, {cfg.SPEED_PEN_UP})',
         f'  elif op == {Move.BACK_TO_WAIT.value}:',
         f'    movej(wait_q, a=0.4, v={cfg.SPEED_TRAVEL}, r=0)',
         f'  elif op == {Move.ABOVE_SAVED.value}:',
@@ -87,6 +128,42 @@ def controller_program(address, port, token, preflight, victory, draw_dz, wait_c
         f'    checked_linear(above, 0.5, {cfg.SPEED_PEN_UP})',
         f'  elif op == {Move.RESTORE.value}:',
         f'    checked_linear(saved, 0.3, {cfg.SPEED_APPROACH})',
+        f'  elif op == {Move.RIGHT_ENTER.value}:',
+        '    rr_origin = get_actual_tcp_pose()',
+        '    rr_origin_q = get_actual_joint_positions()',
+        '    rr_z = z_wait',
+        '    if rr_z < rr_origin[2]:',
+        '      rr_z = rr_origin[2]',
+        '    end',
+        '    if rr_z < rr_start[2]:',
+        '      rr_z = rr_start[2]',
+        '    end',
+        '    rr_above_origin = pose_add(rr_origin, p[0,0,rr_z-rr_origin[2],0,0,0])',
+        '    rr_above_start = pose_add(rr_start, p[0,0,rr_z-rr_start[2],0,0,0])',
+        '    rr_require(get_inverse_kin_has_solution(rr_above_origin, rr_origin_q))',
+        '    rr_require(get_inverse_kin_has_solution(rr_above_start, rr_start_q))',
+        '    rr_q1 = get_inverse_kin(rr_above_origin, rr_origin_q)',
+        '    rr_q2 = get_inverse_kin(rr_above_start, rr_start_q)',
+        '    rr_require(rr_bahn_ok(rr_origin, rr_origin_q, rr_above_origin, rr_q1))',
+        '    rr_require(rr_bahn_ok(rr_above_origin, rr_q1, rr_above_start, rr_q2))',
+        '    rr_require(rr_bahn_ok(rr_above_start, rr_q2, rr_start, rr_start_q))',
+        '    rr_require(rr_bahn_ok(rr_start, rr_start_q, rr_nick, rr_nick_q))',
+        '    rr_require(rr_bahn_ok(rr_nick, rr_nick_q, rr_start, rr_start_q))',
+        '    rr_move(rr_above_origin, rr_q1)',
+        '    rr_move(rr_above_start, rr_q2)',
+        '    rr_move(rr_start, rr_start_q)',
+        f'  elif op == {Move.RIGHT_NOD.value}:',
+        '    rr_require(rr_am_ziel(rr_start, rr_start_q))',
+        '    rr_move(rr_nick, rr_nick_q)',
+        '    rr_move(rr_start, rr_start_q)',
+        f'  elif op == {Move.RIGHT_LEAVE.value}:',
+        '    rr_require(rr_am_ziel(rr_start, rr_start_q))',
+        '    rr_require(rr_bahn_ok(rr_start, rr_start_q, rr_above_start, rr_q2))',
+        '    rr_require(rr_bahn_ok(rr_above_start, rr_q2, rr_above_origin, rr_q1))',
+        '    rr_require(rr_bahn_ok(rr_above_origin, rr_q1, rr_origin, rr_origin_q))',
+        '    rr_move(rr_above_start, rr_q2)',
+        '    rr_move(rr_above_origin, rr_q1)',
+        '    rr_move(rr_origin, rr_origin_q)',
         f'  elif op == {Move.SAVE_VICTORY.value}:',
         *['    ' + line for line in victory],
         f'  elif op == {Move.VICTORY.value}:',

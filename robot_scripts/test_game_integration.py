@@ -60,7 +60,7 @@ class LocalController:
                     if not self.contact.is_set() and abs(position[2] - (cfg.DRAW_DZ - cfg.PEN_PRESS)) < 1e-8:
                         self.contact.set()
                         assert self.allow_contact.wait(5)
-                elif op == Move.SAVE_AND_LIFT:
+                elif op in (Move.SAVE_AND_LIFT, Move.LOCAL_LIFT):
                     saved = position
                 elif op == Move.RESTORE:
                     assert saved is not None
@@ -136,10 +136,12 @@ class IntegrationTests(unittest.TestCase):
             controller.worker.result(timeout=5)
             ops = [op for op, _ in controller.moves]
             self.assertEqual(ops.count(Move.RESTORE), 1)
-            self.assertEqual(ops.count(Move.SAVE_WAIT), 2)
+            self.assertEqual(ops.count(Move.LOCAL_LIFT), 2)
+            self.assertNotIn(Move.SAVE_WAIT, ops)
             self.assertNotIn(Move.JOINTS, ops)
-            self.assertIn(Move.WAIT_OFFSET, ops)
-            self.assertEqual(ops[-2:], [Move.BACK_TO_WAIT, Move.END])
+            self.assertIn(Move.LOCAL_TURN, ops)
+            self.assertEqual(ops[-7:], [Move.RIGHT_ENTER, *([Move.RIGHT_NOD] * 3),
+                                        Move.RIGHT_LEAVE, Move.POINT, Move.END])
             self.assertNotIn(Move.VICTORY, ops)
 
             # Zweite Karte und manueller Abbruch über denselben Empfänger.

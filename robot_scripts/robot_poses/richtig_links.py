@@ -26,17 +26,17 @@ class Gelenkschritt:
     beschleunigung_grad_s2: int
     halten_s: float = 0
     blend_mm: float = 0  # Überschleifradius an diesem Ziel, in Millimetern
+    nickhub_m: float = 0  # senkrecht ab der erreichten Blickpose und wieder zurück
 
 
 NAME = "Du hast’s! · Spieler links"
 MAX_SCHRITT_GRAD = 25
+NICKANZAHL = 3
 SCHRITTE = (
-    Gelenkschritt("Nach links zum Spieler schauen",
-                  (24, -4, 20, 22, 0, 0), 30, 60, blend_mm=4),
-    Gelenkschritt("Einmal deutlich nicken",
-                  (24, -12, 43, 26, -23, 0), 26, 52, halten_s=0.2),
-    Gelenkschritt("Blick wieder heben",
-                  (24, -4, 20, 22, 0, 0), 23, 46, blend_mm=3),
+    # Schulter, Ellbogen und Handgelenk 1 gleichen die Neigung beim Zuwenden aus.
+    # Handgelenk 2 steht für die anschließende Linearbahn außerhalb der Strecklage.
+    Gelenkschritt("Nach links zum Spieler schauen und dreimal senkrecht nicken",
+                  (24, -8, 24, -16, 12, 0), 24, 48, nickhub_m=0.025),
     Gelenkschritt("Zurück nach Home",
                   (0, 0, 0, 0, 0, 0), 24, 48),
 )
@@ -69,6 +69,8 @@ def main(argv=None):
         print(NAME + " · Vorschau ab Home")
         for schritt in SCHRITTE:
             print(f"{schritt.name} · {schritt.tempo_grad_s}°/s · {schritt.winkel_ab_home_grad}° ab Home")
+            if schritt.nickhub_m:
+                print(f"  {NICKANZAHL} × {schritt.nickhub_m * 1000:g} mm senkrecht abwärts und zurück, Blickrichtung fest")
         return 0
 
     vorher = signal.signal(signal.SIGTERM, abbrechen)
@@ -466,6 +468,30 @@ def monitored_program(name, instructions, stop, address, port, token, guard="Tru
     address = str(ipaddress.IPv4Address(address))
     token = uuid.UUID(token).hex
     return '''def %s():
+  def nickweg_erlaubt(blick_q, hub, max_delta):
+    local oben = get_forward_kin(blick_q)
+    local q = blick_q
+    local i = 1
+    while i <= 5:
+      local ziel = pose_add(oben, p[0, 0, -hub*i/5, 0, 0, 0])
+      if not get_inverse_kin_has_solution(ziel, q):
+        return False
+      end
+      q = get_inverse_kin(ziel, q)
+      if not is_within_safety_limits(q):
+        return False
+      end
+      local j = 0
+      while j < 6:
+        if norm(q[j] - blick_q[j]) > max_delta:
+          return False
+        end
+        j = j + 1
+      end
+      i = i + 1
+    end
+    return True
+  end
   global hri_motion_done = False
   thread hri_motion():
     %s
@@ -593,21 +619,39 @@ def pruefe_ziele(auftraege, zustand):
         vorher = auftrag["joints"]
 
 
+def nickbefehle(hub_m):
+    """Den Kopf dreimal zwischen denselben beiden Höhen absenken und anheben."""
+    return [
+        "blick = get_actual_tcp_pose()",
+        f"unten = pose_add(blick, p[0, 0, -{hub_m}, 0, 0, 0])",
+    ] + [
+        "movel(unten, a=0.5, v=0.05, r=0)",
+        "movel(blick, a=0.5, v=0.05, r=0)",
+    ] * NICKANZAHL
+
+
 def zusammenhaengende_fahrt(name, ip, home, schritte, auftraege, lauf):
 
     befehle = []
+    pruefungen = []
     for schritt, auftrag in zip(schritte, auftraege):
         winkel = ", ".join("{:.9f}".format(q) for q in auftrag["joints"])
         befehle.append("movej([{}], a={:.9f}, v={:.9f}, r={:.6f})".format(
             winkel, math.radians(auftrag["acceleration_deg_s2"]), math.radians(auftrag["speed_deg_s"]),
             schritt.blend_mm / 1000))
+        pruefungen.append(f"is_within_safety_limits([{winkel}])")
+        if schritt.nickhub_m:
+            max_delta = math.radians(auftrag["max_change_deg"])
+            pruefungen.append(f"nickweg_erlaubt([{winkel}], {schritt.nickhub_m}, {max_delta:.9f})")
+            befehle.extend(nickbefehle(schritt.nickhub_m))
         if schritt.halten_s:
             befehle.append("sleep({:.3f})".format(schritt.halten_s))
 
     with Controller(ip, allow_motion=True) as steuerung:
         dashboard(ip)
         with MotionLink(steuerung) as link:
-            programm = monitored_program("hri_geste", befehle, "stopj(2.0)", link.address, link.port, link.token)
+            programm = monitored_program("hri_geste", befehle, "stopj(2.0)", link.address, link.port, link.token,
+                                         guard=" and ".join(pruefungen))
             zustand = steuerung.snapshot()
             healthy(zustand)
             if not at_target(zustand, home):
@@ -628,6 +672,9 @@ def fahre_ab_home(name, ip, home, schritte, max_schritt_grad, *, nur_pruefen=Fal
     for schritt in schritte:
         delta = finite_six(schritt.winkel_ab_home_grad, schritt.name)
         ziel = [q + math.radians(d) for q, d in zip(home, delta)]
+        if (not math.isfinite(schritt.nickhub_m) or schritt.nickhub_m < 0
+                or (schritt.nickhub_m and schritt.blend_mm)):
+            raise ValueError("Ungültiger Nickhub oder Überschleifradius für " + schritt.name)
         if not math.isfinite(schritt.halten_s) or schritt.halten_s < 0:
             raise ValueError("Ungültige Haltezeit für " + schritt.name)
         if not math.isfinite(schritt.blend_mm) or schritt.blend_mm < 0 or (schritt.blend_mm and schritt.halten_s):
@@ -645,10 +692,11 @@ def fahre_ab_home(name, ip, home, schritte, max_schritt_grad, *, nur_pruefen=Fal
             pruefe_ziele(auftraege, start)
 
         if nur_pruefen:
-            print("Home-Pose und Stillstand bestätigt. Alle Gestenziele liegen innerhalb der Gelenkgrenzen.", flush=True)
+            print("Home-Pose und Stillstand bestätigt. Gelenkziele geprüft. "
+                  "Der Controller prüft die lineare Nickbahn unmittelbar vor der Fahrt.", flush=True)
             return
 
-        if any(s.blend_mm for s in schritte):
+        if any(s.blend_mm or s.nickhub_m for s in schritte):
             zusammenhaengende_fahrt(name, ip, home, schritte, auftraege, Path(lauf))
         else:
             vorher = home

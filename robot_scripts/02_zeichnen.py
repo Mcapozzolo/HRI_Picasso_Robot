@@ -7,8 +7,9 @@ Starten:
     python3 02_zeichnen.py --karte          # wartet auf picasso_web.py (Port 5005)
     python3 02_zeichnen.py --karte --dry-run
 
-Spielerseite im Web-Interface auswählen. Standardmäßig nimmt der Controller die
-nach dem Abheben in der Warteposition gemessenen Gelenkwinkel als Gestenbasis.
+Spielerseite im Web-Interface auswählen. Standardmäßig reagiert der Controller
+über dem aktuellen Zeichenpunkt. Für einen rechten Treffer fährt er die eingelernten
+Posen an. --gesten-ab-warteposition wählt die Zeichenmitte als Ausgangspunkt.
 Alternativ ist eine feste Gestenhaltung über picasso_config.GESTURE_JOINTS_DEG möglich.
 Der Roboter verbindet sich für Wegpunktbestätigungen zurück zum Zeichenrechner
 (dynamischer TCP-Port; im ROS-Container ein vom Roboter erreichbares Netz verwenden).
@@ -23,7 +24,7 @@ import sys
 import picasso_config as cfg
 import shapes
 from picasso_robot import PicassoRobot
-from game_gestures import (DrawingRound, gesture_anchor, home_gesture, reaction_joints,
+from game_gestures import (DrawingRound, gaze_joints, gesture_anchor, home_gesture, reaction_joints,
                            receive_events, split_guess, victory_offsets)
 from game_motion import drawing_motion
 
@@ -149,13 +150,26 @@ def gesture_targets(anchor):
                    for q in reaction_joints(anchor, command, side)})
 
 
+def nod_checks(gaze_q):
+    """Prüft die untere Nickpose relativ zur Blickhaltung der gewählten Seite."""
+    return [f'gaze_q = {gaze_q}',
+            f'bottom = pose_add(get_forward_kin(gaze_q), p[0, 0, -{cfg.NOD_DROP}, 0, 0, 0])',
+            'if not get_inverse_kin_has_solution(bottom, gaze_q):',
+            '  socket_send_line("LIMIT", "game")', '  halt', 'end',
+            'if not is_within_safety_limits(get_inverse_kin(bottom, gaze_q)):',
+            '  socket_send_line("LIMIT", "game")', '  halt', 'end']
+
+
 def measured_gesture_checks():
     """Bei jeder Geste alle Zielwinkel ab der gerade gemessenen Wartehaltung prüfen."""
-    targets = []
-    for offsets in gesture_targets((0.,) * 6):
+    def relative_q(offsets):
         joints = [f'wait_q[{i}] + ({delta:.9f})' for i, delta in enumerate(offsets)]
-        targets.append('[' + ', '.join(joints) + ']')
-    return check_targets(targets)
+        return '[' + ', '.join(joints) + ']'
+
+    zero = (0.,) * 6
+    checks = check_targets([relative_q(offsets) for offsets in gesture_targets(zero)])
+    checks.extend(nod_checks(relative_q(gaze_joints(zero, 'links'))))
+    return checks
 
 
 def preflight_checks(groups, draw_dz, anchor):
@@ -170,7 +184,11 @@ def preflight_checks(groups, draw_dz, anchor):
     wait_pose = pose_expr(*cfg.DRAW_SHIFT, draw_dz + cfg.WAIT_LIFT)
     lines = [f'if pose_dist(get_actual_tcp_pose(), {wait_pose}) > 0.003:',
              '  socket_send_line("NOT_AT_WAIT", "game")', '  halt', 'end']
-    return lines + check_targets(targets)
+    lines.extend(check_targets(targets))
+    if anchor is not None:
+        gaze = gaze_joints(anchor, 'links')
+        lines.extend(nod_checks('[{}]'.format(_fmt(*gaze))))
+    return lines
 
 
 def victory_checks():
@@ -304,9 +322,13 @@ def go_to_wait(robot, draw_dz):
 
 def draw_loop(robot, draw_dz, preset=None, karte=None, from_wait=False):
     anchor = None if from_wait else gesture_anchor()
-    wait_checks = measured_gesture_checks() if anchor is None else ()
-    if anchor is None:
+    wait_checks = measured_gesture_checks() if from_wait else ()
+    if from_wait:
         print('Gestenbasis: gemessene Gelenkstellung über der Zeichenmitte.')
+    elif anchor is None:
+        if not (math.isfinite(cfg.REACTION_LIFT) and 0 < cfg.LOCAL_NOD_DROP < cfg.REACTION_LIFT - cfg.PEN_LIFT):
+            raise ValueError('Der lokale Nickhub muss positiv sein und die Stiftspitze über PEN_LIFT halten.')
+        print(f'Spielergesten ab {cfg.REACTION_LIFT * 1000:g} mm über dem Papier. Rechter Treffer: eingelernte Posen.')
     field_report()
     go_to_wait(robot, draw_dz)
     while True:
@@ -330,7 +352,7 @@ def draw_loop(robot, draw_dz, preset=None, karte=None, from_wait=False):
         pause_on, pause_s = stroke_pause()
         with receive_events(karte) as events:
             with drawing_motion(robot, checks, victory_checks(), draw_dz, bool(karte), wait_checks) as send:
-                game = DrawingRound(send, events, anchor, draw_dz)
+                game = DrawingRound(send, events, anchor, draw_dz, from_wait=True if from_wait else None)
                 result = game.play(groups, pause_s if pause_on else 0)
         print({'guessed': 'Richtig geraten.', 'finished': 'Fertig gezeichnet.',
                'stopped': 'Runde abgebrochen.'}[result])
