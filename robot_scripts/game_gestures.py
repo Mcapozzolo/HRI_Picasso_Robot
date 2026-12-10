@@ -7,7 +7,7 @@ import time
 
 import picasso_config as cfg
 from game_motion import Move
-from robot_poses import gruss, richtig_rechts, winken
+from robot_poses import falsch_rechts, gruss, richtig_rechts, winken
 
 
 def home_gesture(robot, greeting):
@@ -30,23 +30,6 @@ def gesture_anchor():
 def victory_offsets():
     point, nod = cfg.GESTURE_POINT_DEG, cfg.GESTURE_NOD_DEG
     return [point] + [point - nod, point + nod] * cfg.GESTURE_REPEAT + [point]
-
-
-def gaze_joints(anchor, side):
-    gaze = list(anchor)
-    gaze[0] += math.radians(cfg.LOOK_DEG) * (1 if side == 'links' else -1)
-    return gaze
-
-
-def reaction_joints(anchor, command, side):
-    gaze = gaze_joints(anchor, side)
-    yield gaze
-    if command == 'FALSE':
-        for angle in (cfg.SHAKE_DEG, -cfg.SHAKE_DEG):
-            shake = gaze.copy()
-            shake[4] += math.radians(angle)
-            yield shake
-        yield gaze
 
 
 def split_guess(argument):
@@ -143,60 +126,42 @@ class DrawingRound:
         self.send(Move.POINT, *cfg.DRAW_SHIFT, self.wait, cfg.SPEED_PEN_UP, 0.5)
 
     def has_directed_gesture(self, side):
-        return side is not None and (self.local_reactions or self.from_wait or self.anchor is not None)
+        return side in ('links', 'rechts') and (self.local_reactions or self.from_wait or self.anchor is not None)
 
-    def taught_gesture(self, side):
+    def taught_gesture(self, command, side):
         if self.events.terminal_waiting():
             return
-        self.send(Move.LEFT_ENTER if side == 'links' else Move.RIGHT_ENTER)
-        for _ in range(richtig_rechts.NICKANZAHL):
-            if self.events.terminal_waiting():
-                break
-            self.send(Move.TAUGHT_NOD)
+        entry = Move.LEFT_ENTER if side == 'links' else Move.RIGHT_ENTER
+        if command == 'FALSE':
+            self.send(entry, 1)
+            for direction in falsch_rechts.SCHWENKS:
+                if self.events.terminal_waiting():
+                    break
+                self.send(Move.TAUGHT_SHAKE, direction)
+            self.send(Move.TAUGHT_SHAKE, 0)
+        else:
+            self.send(entry)
+            for _ in range(richtig_rechts.NICKANZAHL):
+                if self.events.terminal_waiting():
+                    break
+                self.send(Move.TAUGHT_NOD)
         self.send(Move.TAUGHT_LEAVE)
 
-    def local_shake(self, side):
+    def audience_victory(self):
         if self.events.terminal_waiting():
             return
-        direction = 1 if side == 'links' else -1
-        look = direction * math.radians(cfg.LOOK_DEG)
-        self.send(Move.LOCAL_TURN, look)
-        shake = direction * math.radians(cfg.SHAKE_DEG)
-        for angle in (look + shake, look - shake, look):
-            if self.events.terminal_waiting():
-                break
-            self.send(Move.LOCAL_TURN, angle)
-        self.send(Move.LOCAL_TURN, 0)
-
-    def gesture(self, command, side):
-        if self.events.terminal_waiting():
-            return
-        directed = self.has_directed_gesture(side)
-        save_wait = directed or self.anchor is not None
-        if save_wait:
-            self.send(Move.SAVE_WAIT)
         if self.anchor is not None:
+            self.send(Move.SAVE_WAIT)
             self.send(Move.JOINTS, *self.anchor)
         if not self.events.terminal_waiting():
-            if command == 'TRUE' and not directed:
-                print('Siegesgeste zum Publikum.')
-                self.send(Move.SAVE_VICTORY)
-                for offset in victory_offsets():
-                    if self.events.terminal_waiting():
-                        break
-                    self.send(Move.VICTORY, math.radians(offset))
-                self.send(Move.VICTORY, 0)
-            else:
-                print('Kopfschütteln zum Spieler', side)
-                op = Move.WAIT_OFFSET if self.from_wait else Move.JOINTS
-                reference = (0.,) * 6 if self.from_wait else self.anchor
-                for target in reaction_joints(reference, command, side):
-                    if self.events.terminal_waiting():
-                        break
-                    self.send(op, *target)
-                if self.anchor is not None:
-                    self.send(Move.JOINTS, *self.anchor)
-        if save_wait:
+            print('Siegesgeste zum Publikum.')
+            self.send(Move.SAVE_VICTORY)
+            for offset in victory_offsets():
+                if self.events.terminal_waiting():
+                    break
+                self.send(Move.VICTORY, math.radians(offset))
+            self.send(Move.VICTORY, 0)
+        if self.anchor is not None:
             self.send(Move.BACK_TO_WAIT)
 
     def react(self, event, resume):
@@ -218,12 +183,10 @@ class DrawingRound:
                 local = False
             if command == 'STOP':
                 return 'stopped'
-            if command == 'TRUE' and side in ('rechts', 'links') and self.has_directed_gesture(side):
-                self.taught_gesture(side)
-            elif local and side is not None:
-                self.local_shake(side)
-            elif command == 'TRUE' or self.has_directed_gesture(side):
-                self.gesture(command, side)
+            if self.has_directed_gesture(side):
+                self.taught_gesture(command, side)
+            elif command == 'TRUE':
+                self.audience_victory()
             if command == 'TRUE':
                 if local:
                     self.park()

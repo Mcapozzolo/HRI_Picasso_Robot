@@ -48,14 +48,13 @@ PEN_LIFT = 0.01     # Stift zwischen den Strichen anheben
 WAIT_LIFT = 0.04    # Warteposition: so hoch über dem Papier
 
 # Im Spiel erfolgen gerichtete Reaktionen direkt über dem letzten Zeichenpunkt.
-# Sechs Winkel in Grad wählen stattdessen die feste Gestenhaltung.
+# Sechs Winkel in Grad wählen die Warteposition als Ausgangspunkt für Spieler-
+# gesten und legen eine feste Haltung für die Siegesgeste zum Publikum fest.
 # Mit eingespanntem Stift den Weg von der Warteposition und die Gesten prüfen.
 GESTURE_JOINTS_DEG = None
 REACTION_LIFT = 0.020   # Höhe über dem Papier bei einer lokalen Reaktion
 DRAW_SEGMENT = 0.008    # nach spätestens 8 mm Zeichenweg auf Tipps reagieren
-LOOK_DEG = 12           # Basis dreht zum Spieler; positiv = links
 NOD_DROP = 0.025        # senkrechter Nickhub in Metern bei fester Blickrichtung
-SHAKE_DEG = 10          # Handgelenk 2
 
 # Pause nach jedem Strich (z. B. Smiley: Kopf - Pause - Auge - Pause - Auge - Pause - Mund),
 # damit das Publikum Zeit zum Raten hat. Zum Testen auf False lassen.

@@ -8,7 +8,7 @@ import time
 import uuid
 
 import picasso_config as cfg
-from robot_poses import richtig_rechts
+from robot_poses import falsch_rechts, richtig_rechts
 
 
 class Move(IntEnum):
@@ -26,10 +26,11 @@ class Move(IntEnum):
     NOD = 12           # ab der Blickpose senkrecht absenken und wieder anheben
     LOCAL_LIFT = 13    # aktuellen Zeichenpunkt merken und direkt darüber abheben
     LOCAL_TURN = 14    # Drehung um die vertikale Achse durch den angehobenen TCP
-    RIGHT_ENTER = 15   # angehobenen Zeichenpunkt merken und zur eingelernten Startpose
+    RIGHT_ENTER = 15   # zur rechten Blickpose, Parameter 0 für Nicken, 1 für Kopfschütteln
     TAUGHT_NOD = 16    # vollständiger Hub für die bei der Anfahrt gewählte Seite
     TAUGHT_LEAVE = 17  # über dieselben Wegpunkte zum angehobenen Zeichenpunkt zurück
-    LEFT_ENTER = 18    # zur um die Sockelachse gedrehten linken Startpose
+    LEFT_ENTER = 18    # gleiche Auswahl an der um die Sockelachse gedrehten linken Blickpose
+    TAUGHT_SHAKE = 19  # 1 nach außen, -1 nach innen, 0 zurück zur Spielerblickrichtung
     RIGHT_NOD = TAUGHT_NOD
     RIGHT_LEAVE = TAUGHT_LEAVE
 
@@ -60,9 +61,11 @@ def controller_program(address, port, token, preflight, victory, draw_dz, wait_c
         'end',
         *richtig_rechts.bahndefinition(start, nick),
         *richtig_rechts.linke_bahndefinition(start, nick),
+        *falsch_rechts.bahndefinition(),
+        *falsch_rechts.bewegungsfunktion(),
         'def rr_require(ok):',
         '  if not ok:',
-        '    socket_send_line("NOD_POSE_LIMIT", "game")',
+        '    socket_send_line("GESTURE_POSE_LIMIT", "game")',
         '    halt',
         '  end',
         'end',
@@ -136,12 +139,16 @@ def controller_program(address, port, token, preflight, victory, draw_dz, wait_c
         f'  elif op == {Move.RESTORE.value}:',
         f'    checked_linear(saved, 0.3, {cfg.SPEED_APPROACH})',
         f'  elif op == {Move.RIGHT_ENTER.value} or op == {Move.LEFT_ENTER.value}:',
+        '    rr_require(cmd[2] == 0 or cmd[2] == 1)',
+        '    shaking = cmd[2] == 1',
         f'    if op == {Move.LEFT_ENTER.value}:',
+        '      outward = 1',
         '      nod_start = rl_start',
         '      nod_start_q = rl_start_q',
         '      nod_tip = rl_nick',
         '      nod_tip_q = rl_nick_q',
         '    else:',
+        '      outward = -1',
         '      nod_start = rr_start',
         '      nod_start_q = rr_start_q',
         '      nod_tip = rr_nick',
@@ -165,15 +172,22 @@ def controller_program(address, port, token, preflight, victory, draw_dz, wait_c
         '    rr_require(rr_bahn_ok(rr_origin, rr_origin_q, rr_above_origin, rr_q1))',
         '    rr_require(rr_bahn_ok(rr_above_origin, rr_q1, rr_above_start, rr_q2))',
         '    rr_require(rr_bahn_ok(rr_above_start, rr_q2, nod_start, nod_start_q))',
-        '    rr_require(rr_bahn_ok(nod_start, nod_start_q, nod_tip, nod_tip_q))',
-        '    rr_require(rr_bahn_ok(nod_tip, nod_tip_q, nod_start, nod_start_q))',
+        '    if shaking:',
+        '      rr_require(shake_prepare(nod_start, nod_start_q, outward))',
+        '    else:',
+        '      rr_require(rr_bahn_ok(nod_start, nod_start_q, nod_tip, nod_tip_q))',
+        '      rr_require(rr_bahn_ok(nod_tip, nod_tip_q, nod_start, nod_start_q))',
+        '    end',
         f'    rr_move(rr_above_origin, rr_q1, {transit})',
         f'    rr_move(rr_above_start, rr_q2, {transit})',
         f'    rr_move(nod_start, nod_start_q, {transit})',
         f'  elif op == {Move.TAUGHT_NOD.value}:',
-        '    rr_require(rr_am_ziel(nod_start, nod_start_q))',
+        '    rr_require(not shaking and rr_am_ziel(nod_start, nod_start_q))',
         f'    rr_move(nod_tip, nod_tip_q, {nod})',
         f'    rr_move(nod_start, nod_start_q, {nod})',
+        f'  elif op == {Move.TAUGHT_SHAKE.value}:',
+        '    rr_require(shaking)',
+        '    rr_require(shake_to(cmd[2]))',
         f'  elif op == {Move.TAUGHT_LEAVE.value}:',
         '    rr_require(rr_am_ziel(nod_start, nod_start_q))',
         '    rr_require(rr_bahn_ok(nod_start, nod_start_q, rr_above_start, rr_q2))',

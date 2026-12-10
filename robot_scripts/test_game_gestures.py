@@ -11,7 +11,7 @@ import picasso_config as cfg
 import shapes
 from game_gestures import DrawingRound, RoundEvents, draw_points, gesture_anchor, home_gesture, split_guess
 from game_motion import Move, controller_program
-from robot_poses import richtig_links, richtig_rechts
+from robot_poses import falsch_links, falsch_rechts, richtig_links, richtig_rechts
 
 drawing = importlib.import_module('02_zeichnen')
 pickup = importlib.import_module('01_grab_pen')
@@ -46,7 +46,7 @@ class RoundTests(unittest.TestCase):
     def test_wrong_guess_resumes_same_segment_both_sides(self):
         self.assertEqual(self.play(), 'finished')
         expected = [move for move in self.moves if move[0] == Move.POINT]
-        for side, sign in [('links', 1), ('rechts', -1)]:
+        for side, entry in [('links', Move.LEFT_ENTER), ('rechts', Move.RIGHT_ENTER)]:
             with self.subTest(side=side):
                 self.events = self.game.events = RoundEvents()
                 self.moves.clear()
@@ -58,13 +58,11 @@ class RoundTests(unittest.TestCase):
                 self.assertEqual(self.play(), 'finished')
                 ops = [op for op, _ in self.moves]
                 i, j = ops.index(Move.SAVE_AND_LIFT), ops.index(Move.RESTORE)
-                self.assertEqual(ops[j-2:j+1], [Move.BACK_TO_WAIT, Move.ABOVE_SAVED, Move.RESTORE])
+                self.assertEqual(ops[j-2:j+1], [Move.TAUGHT_LEAVE, Move.ABOVE_SAVED, Move.RESTORE])
                 self.assertEqual(ops[i-1], Move.POINT)
                 self.assertEqual(self.moves[i-1][1][2], self.game.down)
-                self.assertEqual(self.moves[i+3], (Move.JOINTS, ANCHOR))
-                gaze = self.moves[i+4][1]
-                self.assertAlmostEqual(gaze[0], ANCHOR[0] + sign * math.radians(cfg.LOOK_DEG))
-                self.assertEqual(self.moves[i+5][1][4], gaze[4] + math.radians(cfg.SHAKE_DEG))
+                self.assertEqual(self.moves[i+2], (entry, (1,)))
+                self.assertEqual(self.moves[i+3:j-2], [(Move.TAUGHT_SHAKE, (d,)) for d in (1,-1,1,-1,1,-1,0)])
                 remaining_points = [m for m in self.moves[:i] + self.moves[j+1:] if m[0] == Move.POINT]
                 self.assertEqual(remaining_points, expected)
 
@@ -76,7 +74,7 @@ class RoundTests(unittest.TestCase):
         self.assertEqual(self.play(), 'finished')
         ops = [op for op, _ in self.moves]
         self.assertNotIn(Move.RESTORE, ops)
-        self.assertEqual(self.moves[ops.index(Move.BACK_TO_WAIT) + 1][1][:3], (0.01, 0.02, self.game.up))
+        self.assertEqual(self.moves[ops.index(Move.TAUGHT_LEAVE) + 1][1][:3], (0.01, 0.02, self.game.up))
 
     def test_correct_both_sides_and_group(self):
         for side in ('links', 'rechts', None):
@@ -106,10 +104,12 @@ class RoundTests(unittest.TestCase):
                 self.events = self.game.events = RoundEvents()
                 self.moves.clear()
                 self.events.accept('FALSE', 'links')
-                self.inject(Move.JOINTS, command, 'rechts')
+                self.inject(Move.TAUGHT_SHAKE, command, 'rechts')
                 self.assertEqual(self.play(), outcome)
                 self.assertNotIn(Move.RESTORE, [op for op, _ in self.moves])
-                self.assertEqual(self.moves[-1][0], Move.RIGHT_LEAVE if command == 'TRUE' else Move.BACK_TO_WAIT)
+                self.assertEqual(self.moves[-1][0], Move.TAUGHT_LEAVE)
+                self.assertEqual([args for op,args in self.moves if op == Move.TAUGHT_SHAKE], [(1,), (0,)])
+                self.assertEqual([op for op,_ in self.moves].count(Move.RIGHT_ENTER), int(command == 'TRUE'))
 
     def test_manual_stop_and_clean_finish(self):
         self.inject(Move.POINT, 'STOP', None)
@@ -154,14 +154,14 @@ class RoundTests(unittest.TestCase):
         degrees = [22, -60, 66, -87, -88, 110]
         with patch.object(cfg, 'GESTURE_JOINTS_DEG', degrees):
             self.game = DrawingRound(self.send, self.events, gesture_anchor(), cfg.DRAW_DZ)
-        self.events.accept('FALSE', 'links')
-        self.assertEqual(self.play(), 'finished')
+        self.events.accept('TRUE', None)
+        self.assertEqual(self.play(), 'guessed')
         self.assertIn((Move.JOINTS, tuple(map(math.radians, degrees))), self.moves)
         self.assertNotIn(Move.WAIT_OFFSET, [op for op, _ in self.moves])
 
-    def test_measured_wait_gestures_use_offsets_after_parking(self):
+    def test_both_gestures_use_player_pose_after_parking_in_wait_mode(self):
         for command in ('FALSE', 'TRUE'):
-            for side, sign in [('links', 1), ('rechts', -1)]:
+            for side, entry in [('links', Move.LEFT_ENTER), ('rechts', Move.RIGHT_ENTER)]:
                 with self.subTest(command=command, side=side):
                     self.moves.clear()
                     self.events = RoundEvents()
@@ -170,33 +170,37 @@ class RoundTests(unittest.TestCase):
                     self.assertEqual(self.play(), 'finished' if command == 'FALSE' else 'guessed')
                     ops = [op for op, _ in self.moves]
                     if command == 'TRUE':
-                        entry = Move.LEFT_ENTER if side == 'links' else Move.RIGHT_ENTER
                         self.assertEqual(ops[-7:], [Move.SAVE_AND_LIFT, Move.POINT, entry,
                                                     *([Move.TAUGHT_NOD] * 3), Move.TAUGHT_LEAVE])
                         continue
-                    start = ops.index(Move.SAVE_WAIT)
+                    start = ops.index(entry)
                     self.assertEqual(ops[start-2:start], [Move.SAVE_AND_LIFT, Move.POINT])
                     self.assertEqual(self.moves[start-1][1][:3], (*cfg.DRAW_SHIFT, self.game.wait))
-                    self.assertEqual(self.moves[start+1], (Move.WAIT_OFFSET, (sign * math.radians(cfg.LOOK_DEG), 0, 0, 0, 0, 0)))
+                    self.assertEqual(self.moves[start], (entry, (1,)))
+                    self.assertEqual(ops[start+1:start+9], [Move.TAUGHT_SHAKE] * 7 + [Move.TAUGHT_LEAVE])
                     self.assertNotIn(Move.JOINTS, ops)
                     self.assertNotIn(Move.VICTORY, ops)
                     self.assertNotIn(Move.NOD, ops)
                     self.assertEqual(ops.count(Move.RESTORE), 1)
-                    self.assertIn(Move.BACK_TO_WAIT, ops)
+                    self.assertEqual(ops[ops.index(Move.RESTORE)-1], Move.ABOVE_SAVED)
 
-    def test_controller_checks_offsets_from_the_same_measured_joints_it_moves_from(self):
-        checks = drawing.measured_gesture_checks()
-        script = controller_program('127.0.0.1', 5000, 'test', [], [], cfg.DRAW_DZ, checks)
-        capture = script.index(f'  elif op == {Move.SAVE_WAIT.value}:')
-        self.assertEqual(script[capture+1], '    wait_q = get_actual_joint_positions()')
-        self.assertEqual(script[capture+2:capture+2+len(checks)], ['    ' + line for line in checks])
-        self.assertTrue(any('is_within_safety_limits([wait_q[0]' in line for line in checks))
-        calc = script[script.index(f'    if op == {Move.WAIT_OFFSET.value}:') + 1]
-        for i in range(6):
-            self.assertIn(f'wait_q[{i}] + cmd[{i+2}]', calc)
+    def test_shake_checks_both_extremes_and_returns_with_the_nod_motion_profile(self):
+        script = controller_program('127.0.0.1', 5000, 'test', [], [], cfg.DRAW_DZ)
+        check = script.index('      rr_require(shake_prepare(nod_start, nod_start_q, outward))')
+        first_move = next(i for i,s in enumerate(script) if s.startswith('    rr_move(rr_above_origin'))
+        self.assertLess(check, first_move)
+        self.assertIn('  return p[center[0],center[1],center[2],rotated[3],rotated[4],rotated[5]]', script)
+        self.assertIn(f'  movel(target, a={richtig_rechts.A}, v={richtig_rechts.V}, r=0)', falsch_rechts.bewegungsfunktion())
+        paths = '\n'.join(falsch_rechts.bahndefinition())
+        for source,target in [('center','shake_outer'), ('shake_outer','shake_inner'), ('shake_inner','shake_outer'),
+                              ('shake_inner','center'), ('shake_outer','center')]:
+            self.assertIn(f'rr_bahn_ok({source}, {source}_q, {target}, {target}_q)', paths)
+        with patch.object(falsch_rechts, 'ausfuehren') as run:
+            falsch_links.ausfuehren('192.0.2.1', nur_pruefen=True)
+            run.assert_called_once_with('192.0.2.1', None, nur_pruefen=True, links=True)
 
     def test_local_reactions_start_at_contact_and_only_park_after_a_hit(self):
-        for side, sign in [('links', 1), ('rechts', -1)]:
+        for side, entry in [('links', Move.LEFT_ENTER), ('rechts', Move.RIGHT_ENTER)]:
             for command in ('TRUE', 'FALSE'):
                 with self.subTest(command=command, side=side):
                     self.moves.clear()
@@ -210,16 +214,13 @@ class RoundTests(unittest.TestCase):
                     self.assertEqual(self.play(), 'guessed' if command == 'TRUE' else 'finished')
                     ops = [op for op, _ in self.moves]
                     start = ops.index(Move.LOCAL_LIFT)
-                    look = math.radians(sign * cfg.LOOK_DEG)
-                    shake = math.radians(sign * cfg.SHAKE_DEG)
                     if command == 'TRUE':
-                        entry = Move.LEFT_ENTER if side == 'links' else Move.RIGHT_ENTER
                         expected = [(Move.LOCAL_LIFT, ()), (entry, ()),
                                     *([(Move.TAUGHT_NOD, ())] * 3), (Move.TAUGHT_LEAVE, ())]
                     else:
-                        expected = [(Move.LOCAL_LIFT, ()), (Move.LOCAL_TURN, (look,))]
-                        expected += [(Move.LOCAL_TURN, (a,)) for a in (look+shake, look-shake, look)]
-                        expected.append((Move.LOCAL_TURN, (0,)))
+                        expected = [(Move.LOCAL_LIFT, ()), (entry, (1,))]
+                        expected += [(Move.TAUGHT_SHAKE, (d,)) for d in (1,-1,1,-1,1,-1,0)]
+                        expected.append((Move.TAUGHT_LEAVE, ()))
                     self.assertEqual(self.moves[start:start+len(expected)], expected)
                     self.assertEqual(self.moves[start-1][1][2], self.game.down)
                     after = start + len(expected)
@@ -237,10 +238,11 @@ class RoundTests(unittest.TestCase):
                 self.events = RoundEvents()
                 self.game = DrawingRound(self.send, self.events, None, cfg.DRAW_DZ)
                 self.events.accept('FALSE', 'links')
-                self.inject(Move.LOCAL_TURN, command, None)
+                self.inject(Move.TAUGHT_SHAKE, command, None)
                 self.assertEqual(self.play(), 'guessed' if command == 'TRUE' else 'stopped')
-                self.assertEqual(self.moves[2], (Move.LOCAL_TURN, (0,)))
-                self.assertEqual(self.moves[3][1][:3], (*cfg.DRAW_SHIFT, self.game.wait))
+                self.assertEqual(self.moves[2:5], [(Move.TAUGHT_SHAKE, (1,)), (Move.TAUGHT_SHAKE, (0,)),
+                                                  (Move.TAUGHT_LEAVE, ())])
+                self.assertEqual(self.moves[5][1][:3], (*cfg.DRAW_SHIFT, self.game.wait))
                 ops = [op for op, _ in self.moves]
                 self.assertEqual(ops.count(Move.SAVE_VICTORY), int(command == 'TRUE'))
                 self.assertNotIn(Move.RESTORE, ops)
@@ -296,7 +298,7 @@ class RoundTests(unittest.TestCase):
         i = script.index(f'  elif op == {Move.TAUGHT_NOD.value}:')
         nod = f'{richtig_rechts.A}, {richtig_rechts.V}'
         transit = f'{richtig_rechts.ANFAHRT_A}, {richtig_rechts.ANFAHRT_V}'
-        self.assertEqual(script[i+1:i+4], ['    rr_require(rr_am_ziel(nod_start, nod_start_q))',
+        self.assertEqual(script[i+1:i+4], ['    rr_require(not shaking and rr_am_ziel(nod_start, nod_start_q))',
                                            f'    rr_move(nod_tip, nod_tip_q, {nod})',
                                            f'    rr_move(nod_start, nod_start_q, {nod})'])
         self.assertLess(richtig_rechts.ANFAHRT_V, richtig_rechts.V)

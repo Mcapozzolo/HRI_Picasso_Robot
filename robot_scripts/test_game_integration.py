@@ -139,7 +139,8 @@ class IntegrationTests(unittest.TestCase):
             self.assertEqual(ops.count(Move.LOCAL_LIFT), 2)
             self.assertNotIn(Move.SAVE_WAIT, ops)
             self.assertNotIn(Move.JOINTS, ops)
-            self.assertIn(Move.LOCAL_TURN, ops)
+            start = ops.index(Move.LEFT_ENTER)
+            self.assertEqual(ops[start+1:start+10], [Move.TAUGHT_SHAKE] * 7 + [Move.TAUGHT_LEAVE, Move.RESTORE])
             self.assertEqual(ops[-7:], [Move.RIGHT_ENTER, *([Move.RIGHT_NOD] * 3),
                                         Move.RIGHT_LEAVE, Move.POINT, Move.END])
             self.assertNotIn(Move.VICTORY, ops)

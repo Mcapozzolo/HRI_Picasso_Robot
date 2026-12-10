@@ -8,9 +8,9 @@ Starten:
     python3 02_zeichnen.py --karte --dry-run
 
 Spielerseite im Web-Interface auswählen. Standardmäßig reagiert der Controller
-über dem aktuellen Zeichenpunkt. Bei einem Treffer nickt er auf der eingelernten
-Bahn, für links um die Sockelachse gedreht. --gesten-ab-warteposition wählt die Zeichenmitte als Ausgangspunkt.
-Alternativ ist eine feste Gestenhaltung über picasso_config.GESTURE_JOINTS_DEG möglich.
+über dem aktuellen Zeichenpunkt. In der Blickpose des Spielers nickt er bei einem
+Treffer oder schüttelt bei einem falschen Tipp dreimal den Kopf und zeichnet weiter.
+--gesten-ab-warteposition wählt die Zeichenmitte als Ausgangspunkt.
 Der Roboter verbindet sich für Wegpunktbestätigungen zurück zum Zeichenrechner
 (dynamischer TCP-Port; im ROS-Container ein vom Roboter erreichbares Netz verwenden).
 """
@@ -24,7 +24,7 @@ import sys
 import picasso_config as cfg
 import shapes
 from picasso_robot import PicassoRobot
-from game_gestures import (DrawingRound, gesture_anchor, home_gesture, reaction_joints,
+from game_gestures import (DrawingRound, gesture_anchor, home_gesture,
                            receive_events, split_guess, victory_offsets)
 from game_motion import drawing_motion
 
@@ -145,20 +145,6 @@ def check_targets(targets):
     return lines
 
 
-def gesture_targets(anchor):
-    return sorted({tuple(q) for side in ('links', 'rechts') for q in reaction_joints(anchor, 'FALSE', side)})
-
-
-def measured_gesture_checks():
-    """Bei jeder Geste alle Zielwinkel ab der gerade gemessenen Wartehaltung prüfen."""
-    def relative_q(offsets):
-        joints = [f'wait_q[{i}] + ({delta:.9f})' for i, delta in enumerate(offsets)]
-        return '[' + ', '.join(joints) + ']'
-
-    zero = (0.,) * 6
-    return check_targets([relative_q(offsets) for offsets in gesture_targets(zero)])
-
-
 def preflight_checks(groups, draw_dz, anchor):
     """Prüft Zeichenpunkte und lokale Gestenziele im Controller vor dem ersten Strich."""
     points = {point for group in groups for stroke in group for point in stroke}
@@ -166,8 +152,7 @@ def preflight_checks(groups, draw_dz, anchor):
                for z in (draw_dz - cfg.PEN_PRESS, draw_dz + cfg.PEN_LIFT)]
     targets.append(pose_expr(*cfg.DRAW_SHIFT, draw_dz + cfg.WAIT_LIFT))
     if anchor is not None:
-        for q in [anchor, *gesture_targets(anchor)]:
-            targets.append('[{}]'.format(_fmt(*q)))
+        targets.append('[{}]'.format(_fmt(*anchor)))
     wait_pose = pose_expr(*cfg.DRAW_SHIFT, draw_dz + cfg.WAIT_LIFT)
     lines = [f'if pose_dist(get_actual_tcp_pose(), {wait_pose}) > 0.003:',
              '  socket_send_line("NOT_AT_WAIT", "game")', '  halt', 'end']
@@ -306,13 +291,12 @@ def go_to_wait(robot, draw_dz):
 
 def draw_loop(robot, draw_dz, preset=None, karte=None, from_wait=False):
     anchor = None if from_wait else gesture_anchor()
-    wait_checks = measured_gesture_checks() if from_wait else ()
     if from_wait:
-        print('Gestenbasis: gemessene Gelenkstellung über der Zeichenmitte.')
+        print('Spielergesten beginnen über der Zeichenmitte.')
     elif anchor is None:
         if not (math.isfinite(cfg.REACTION_LIFT) and cfg.REACTION_LIFT >= cfg.PEN_LIFT > 0):
             raise ValueError('Die Reaktionshöhe muss mindestens der Stifttransporthöhe entsprechen.')
-        print(f'Spielergesten ab {cfg.REACTION_LIFT * 1000:g} mm über dem Papier. Treffer nutzen die eingelernte Nickbahn.')
+        print(f'Spielergesten ab {cfg.REACTION_LIFT * 1000:g} mm über dem Papier. Nicken und Kopfschütteln ab der Spielerblickpose.')
     field_report()
     go_to_wait(robot, draw_dz)
     while True:
@@ -335,7 +319,7 @@ def draw_loop(robot, draw_dz, preset=None, karte=None, from_wait=False):
         checks = preflight_checks(groups, draw_dz, anchor)
         pause_on, pause_s = stroke_pause()
         with receive_events(karte) as events:
-            with drawing_motion(robot, checks, victory_checks(), draw_dz, bool(karte), wait_checks) as send:
+            with drawing_motion(robot, checks, victory_checks(), draw_dz, bool(karte)) as send:
                 game = DrawingRound(send, events, anchor, draw_dz, from_wait=True if from_wait else None)
                 result = game.play(groups, pause_s if pause_on else 0)
         print({'guessed': 'Richtig geraten.', 'finished': 'Fertig gezeichnet.',
