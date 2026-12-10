@@ -1,7 +1,7 @@
 """Integration über Loopback. Benötigt requirements_laptop.txt, keine Roboterhardware."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 import importlib
 import json
 import os
@@ -106,7 +106,10 @@ class IntegrationTests(unittest.TestCase):
             stack.enter_context(patch.dict(web.GAME_STATE))
             stack.enter_context(patch.object(web.vosk, 'KaldiRecognizer', return_value=ScriptedSpeech()))
             http = web.app.test_client()
-            game = pool.submit(drawing.draw_loop, controller, cfg.DRAW_DZ, karte=cards, from_wait=True)
+            stack.enter_context(patch('sys.argv', ['02_zeichnen.py', '--karte']))
+            stack.enter_context(patch.object(drawing, 'PicassoRobot', return_value=nullcontext(controller)))
+            stack.enter_context(patch.object(drawing, 'KartenEmpfang', return_value=cards))
+            game = pool.submit(drawing.main)
             stack.callback(lambda: finish.write('q\n'))
 
             server = make_server('127.0.0.1', 0, web.app, threaded=True)

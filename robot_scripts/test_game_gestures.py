@@ -127,16 +127,23 @@ class RoundTests(unittest.TestCase):
                 self.assertTrue(all(math.dist(p, q) <= cfg.DRAW_SEGMENT + 1e-10
                                     for p, q in zip(actual, actual[1:])))
 
-    def test_missing_live_anchor_and_legacy_guesses(self):
-        with patch.object(cfg, 'GESTURE_JOINTS_DEG', None):
-            self.game.anchor = gesture_anchor()
-            self.assertIsNone(self.game.anchor)
-        self.events.accept('TRUE', 'links')
+    def test_group_victory_and_legacy_guesses(self):
+        self.game = DrawingRound(self.send, self.events, None, cfg.DRAW_DZ)
+        self.events.accept('TRUE', None)
         self.assertEqual(self.play(), 'guessed')
         self.assertEqual([op for op, _ in self.moves[:3]], [Move.SAVE_AND_LIFT, Move.POINT, Move.SAVE_VICTORY])
         self.assertEqual(self.moves[-1], (Move.VICTORY, (0,)))
         self.assertEqual(split_guess('LINKS'), (None, 'LINKS'))
         self.assertEqual(split_guess('@rechts HAUS'), ('rechts', 'HAUS'))
+
+    def test_explicit_config_selects_fixed_gesture_joints(self):
+        degrees = [22, -60, 66, -87, -88, 110]
+        with patch.object(cfg, 'GESTURE_JOINTS_DEG', degrees):
+            self.game = DrawingRound(self.send, self.events, gesture_anchor(), cfg.DRAW_DZ)
+        self.events.accept('TRUE', 'links')
+        self.assertEqual(self.play(), 'guessed')
+        self.assertIn((Move.JOINTS, tuple(map(math.radians, degrees))), self.moves)
+        self.assertNotIn(Move.WAIT_OFFSET, [op for op, _ in self.moves])
 
     def test_measured_wait_gestures_use_offsets_after_parking(self):
         for command in ('FALSE', 'TRUE'):
@@ -144,7 +151,7 @@ class RoundTests(unittest.TestCase):
                 with self.subTest(command=command, side=side):
                     self.moves.clear()
                     self.events = RoundEvents()
-                    self.game = DrawingRound(self.send, self.events, None, cfg.DRAW_DZ, from_wait=True)
+                    self.game = DrawingRound(self.send, self.events, None, cfg.DRAW_DZ)
                     self.inject(Move.POINT, command, side)
                     self.assertEqual(self.play(), 'finished' if command == 'FALSE' else 'guessed')
                     ops = [op for op, _ in self.moves]

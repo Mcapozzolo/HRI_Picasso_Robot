@@ -7,8 +7,8 @@ Starten:
     python3 02_zeichnen.py --karte          # wartet auf picasso_web.py (Port 5005)
     python3 02_zeichnen.py --karte --dry-run
 
-Spielerseite im Web-Interface auswählen. Mit --gesten-ab-warteposition nimmt der
-Controller die Gelenkwinkel nach dem Abheben in der Warteposition als Gestenbasis.
+Spielerseite im Web-Interface auswählen. Standardmäßig nimmt der Controller die
+nach dem Abheben in der Warteposition gemessenen Gelenkwinkel als Gestenbasis.
 Alternativ ist eine feste Gestenhaltung über picasso_config.GESTURE_JOINTS_DEG möglich.
 Der Roboter verbindet sich für Wegpunktbestätigungen zurück zum Zeichenrechner
 (dynamischer TCP-Port; im ROS-Container ein vom Roboter erreichbares Netz verwenden).
@@ -303,10 +303,9 @@ def go_to_wait(robot, draw_dz):
 
 
 def draw_loop(robot, draw_dz, preset=None, karte=None, from_wait=False):
-    from_wait = from_wait or (robot.dry_run and cfg.GESTURE_JOINTS_DEG is None)
     anchor = None if from_wait else gesture_anchor()
-    wait_checks = measured_gesture_checks() if from_wait else ()
-    if from_wait:
+    wait_checks = measured_gesture_checks() if anchor is None else ()
+    if anchor is None:
         print('Gestenbasis: gemessene Gelenkstellung über der Zeichenmitte.')
     field_report()
     go_to_wait(robot, draw_dz)
@@ -331,7 +330,7 @@ def draw_loop(robot, draw_dz, preset=None, karte=None, from_wait=False):
         pause_on, pause_s = stroke_pause()
         with receive_events(karte) as events:
             with drawing_motion(robot, checks, victory_checks(), draw_dz, bool(karte), wait_checks) as send:
-                game = DrawingRound(send, events, anchor, draw_dz, from_wait)
+                game = DrawingRound(send, events, anchor, draw_dz)
                 result = game.play(groups, pause_s if pause_on else 0)
         print({'guessed': 'Richtig geraten.', 'finished': 'Fertig gezeichnet.',
                'stopped': 'Runde abgebrochen.'}[result])
@@ -376,7 +375,7 @@ def main():
     parser.add_argument('--ip', help='Roboter-IP')
     parser.add_argument('--dry-run', action='store_true', help='Befehle nur anzeigen')
     parser.add_argument('--gesten-ab-warteposition', action='store_true',
-                        help='Spielergesten relativ zur gemessenen Wartehaltung über dem Papier ausführen')
+                        help='gemessene Wartehaltung auch bei konfigurierter fester Gestenhaltung verwenden')
     parser.add_argument('--list', action='store_true', help='Formen auflisten')
     parser.add_argument('--karte', nargs='?', const=5005, type=int, metavar='PORT',
                         help='Auf picasso_web.py hören (Standard-Port 5005)')

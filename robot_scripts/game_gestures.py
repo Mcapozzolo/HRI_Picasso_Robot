@@ -21,7 +21,6 @@ def home_gesture(robot, greeting):
 def gesture_anchor():
     degrees = cfg.GESTURE_JOINTS_DEG
     if degrees is None:
-        print('Treffer verwenden die Publikumsgeste. Für lokale Gesten ab Wartehaltung: --gesten-ab-warteposition.')
         return None
     if len(degrees) != 6 or not all(map(math.isfinite, degrees)):
         raise ValueError('GESTURE_JOINTS_DEG braucht sechs endliche Gelenkwinkel in Grad.')
@@ -129,11 +128,11 @@ def draw_points(points):
 
 
 class DrawingRound:
-    def __init__(self, send, events, anchor, draw_dz, from_wait=False):
+    def __init__(self, send, events, anchor, draw_dz, from_wait=None):
         self.send = send
         self.events = events
-        self.anchor = None if from_wait else anchor
-        self.from_wait = from_wait
+        self.from_wait = (anchor is None) if from_wait is None else from_wait
+        self.anchor = None if self.from_wait else anchor
         self.down = draw_dz - cfg.PEN_PRESS
         self.up = draw_dz + cfg.PEN_LIFT
         self.wait = draw_dz + cfg.WAIT_LIFT
