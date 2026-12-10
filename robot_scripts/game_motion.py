@@ -21,9 +21,10 @@ class Move(IntEnum):
     VICTORY = 8
     END = 9
     SAVE_VICTORY = 10
+    WAIT_OFFSET = 11   # sechs Gelenkwinkel relativ zur gemessenen Wartehaltung
 
 
-def controller_program(address, port, token, preflight, victory, draw_dz):
+def controller_program(address, port, token, preflight, victory, draw_dz, wait_checks=()):
     """Der Controller quittiert jeden Schritt erst nach der Bewegung (Blendradius 0)."""
     joints = ', '.join(map(str, cfg.NULLPUNKT_JOINTS))
     lines = [
@@ -65,8 +66,12 @@ def controller_program(address, port, token, preflight, victory, draw_dz):
         '    end',
         f'  elif op == {Move.SAVE_WAIT.value}:',
         '    wait_q = get_actual_joint_positions()',
-        f'  elif op == {Move.JOINTS.value}:',
+        *['    ' + line for line in wait_checks],
+        f'  elif op == {Move.JOINTS.value} or op == {Move.WAIT_OFFSET.value}:',
         '    target_q = [cmd[2], cmd[3], cmd[4], cmd[5], cmd[6], cmd[7]]',
+        f'    if op == {Move.WAIT_OFFSET.value}:',
+        '      target_q = [' + ', '.join(f'wait_q[{i}] + cmd[{i+2}]' for i in range(6)) + ']',
+        '    end',
         '    if not is_within_safety_limits(target_q):',
         '      socket_send_line("LIMIT", "game")',
         '      halt',
@@ -99,7 +104,7 @@ def controller_program(address, port, token, preflight, victory, draw_dz):
 
 
 @contextmanager
-def drawing_motion(robot, preflight, victory, draw_dz, interactive):
+def drawing_motion(robot, preflight, victory, draw_dz, interactive, wait_checks=()):
     """Liefert einen synchronen Bewegungsbefehl für die echte oder simulierte Runde."""
     if robot.dry_run:
         def simulate(op, *args):
@@ -117,7 +122,7 @@ def drawing_motion(robot, preflight, victory, draw_dz, interactive):
         server.bind((address, 0))
         server.listen(1)
         server.settimeout(15)
-        script = controller_program(address, server.getsockname()[1], token, preflight, victory, draw_dz)
+        script = controller_program(address, server.getsockname()[1], token, preflight, victory, draw_dz, wait_checks)
         try:
             robot.run_program(script, name='picasso_runde', wait=False)
             connection, sender = server.accept()

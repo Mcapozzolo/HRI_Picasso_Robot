@@ -129,7 +129,7 @@ class RoundTests(unittest.TestCase):
 
     def test_missing_live_anchor_and_legacy_guesses(self):
         with patch.object(cfg, 'GESTURE_JOINTS_DEG', None):
-            self.game.anchor = gesture_anchor(False)
+            self.game.anchor = gesture_anchor()
             self.assertIsNone(self.game.anchor)
         self.events.accept('TRUE', 'links')
         self.assertEqual(self.play(), 'guessed')
@@ -137,6 +137,36 @@ class RoundTests(unittest.TestCase):
         self.assertEqual(self.moves[-1], (Move.VICTORY, (0,)))
         self.assertEqual(split_guess('LINKS'), (None, 'LINKS'))
         self.assertEqual(split_guess('@rechts HAUS'), ('rechts', 'HAUS'))
+
+    def test_measured_wait_gestures_use_offsets_after_parking(self):
+        for command in ('FALSE', 'TRUE'):
+            for side, sign in [('links', 1), ('rechts', -1)]:
+                with self.subTest(command=command, side=side):
+                    self.moves.clear()
+                    self.events = RoundEvents()
+                    self.game = DrawingRound(self.send, self.events, None, cfg.DRAW_DZ, from_wait=True)
+                    self.inject(Move.POINT, command, side)
+                    self.assertEqual(self.play(), 'finished' if command == 'FALSE' else 'guessed')
+                    ops = [op for op, _ in self.moves]
+                    start = ops.index(Move.SAVE_WAIT)
+                    self.assertEqual(ops[start-2:start], [Move.SAVE_AND_LIFT, Move.POINT])
+                    self.assertEqual(self.moves[start-1][1][:3], (*cfg.DRAW_SHIFT, self.game.wait))
+                    self.assertEqual(self.moves[start+1], (Move.WAIT_OFFSET, (sign * math.radians(cfg.LOOK_DEG), 0, 0, 0, 0, 0)))
+                    self.assertNotIn(Move.JOINTS, ops)
+                    self.assertNotIn(Move.VICTORY, ops)
+                    self.assertEqual(ops.count(Move.RESTORE), int(command == 'FALSE'))
+                    self.assertIn(Move.BACK_TO_WAIT, ops)
+
+    def test_controller_checks_offsets_from_the_same_measured_joints_it_moves_from(self):
+        checks = drawing.measured_gesture_checks()
+        script = controller_program('127.0.0.1', 5000, 'test', [], [], cfg.DRAW_DZ, checks)
+        capture = script.index(f'  elif op == {Move.SAVE_WAIT.value}:')
+        self.assertEqual(script[capture+1], '    wait_q = get_actual_joint_positions()')
+        self.assertEqual(script[capture+2:capture+2+len(checks)], ['    ' + line for line in checks])
+        self.assertTrue(any('is_within_safety_limits([wait_q[0]' in line for line in checks))
+        calc = script[script.index(f'    if op == {Move.WAIT_OFFSET.value}:') + 1]
+        for i in range(6):
+            self.assertIn(f'wait_q[{i}] + cmd[{i+2}]', calc)
 
     def test_wait_position_and_gesture_targets_are_checked_before_ready(self):
         checks = drawing.preflight_checks(GROUPS, cfg.DRAW_DZ, ANCHOR)

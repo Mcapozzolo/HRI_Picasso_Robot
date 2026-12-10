@@ -18,13 +18,10 @@ def home_gesture(robot, greeting):
         pose.ausfuehren(robot.socket_ur.getpeername()[0], cfg.HOME_JOINTS)
 
 
-def gesture_anchor(dry_run):
+def gesture_anchor():
     degrees = cfg.GESTURE_JOINTS_DEG
     if degrees is None:
-        if dry_run:
-            print('[DRY-RUN] Simuliere lokale Gesten mit einer Beispielstellung.')
-            return tuple(cfg.NULLPUNKT_JOINTS)
-        print('Lokale Gestenposition fehlt (GESTURE_JOINTS_DEG). Treffer verwenden die Publikumsgeste.')
+        print('Treffer verwenden die Publikumsgeste. Für lokale Gesten ab Wartehaltung: --gesten-ab-warteposition.')
         return None
     if len(degrees) != 6 or not all(map(math.isfinite, degrees)):
         raise ValueError('GESTURE_JOINTS_DEG braucht sechs endliche Gelenkwinkel in Grad.')
@@ -132,10 +129,11 @@ def draw_points(points):
 
 
 class DrawingRound:
-    def __init__(self, send, events, anchor, draw_dz):
+    def __init__(self, send, events, anchor, draw_dz, from_wait=False):
         self.send = send
         self.events = events
-        self.anchor = anchor
+        self.anchor = None if from_wait else anchor
+        self.from_wait = from_wait
         self.down = draw_dz - cfg.PEN_PRESS
         self.up = draw_dz + cfg.PEN_LIFT
         self.wait = draw_dz + cfg.WAIT_LIFT
@@ -143,14 +141,20 @@ class DrawingRound:
     def park(self):
         self.send(Move.POINT, *cfg.DRAW_SHIFT, self.wait, cfg.SPEED_PEN_UP, 0.5)
 
+    def has_directed_gesture(self, side):
+        return side is not None and (self.from_wait or self.anchor is not None)
+
     def gesture(self, command, side):
         if self.events.terminal_waiting():
             return
-        if self.anchor is not None:
+        directed = self.has_directed_gesture(side)
+        save_wait = directed or self.anchor is not None
+        if save_wait:
             self.send(Move.SAVE_WAIT)
+        if self.anchor is not None:
             self.send(Move.JOINTS, *self.anchor)
         if not self.events.terminal_waiting():
-            if command == 'TRUE' and (side is None or self.anchor is None):
+            if command == 'TRUE' and not directed:
                 print('Siegesgeste zum Publikum.')
                 self.send(Move.SAVE_VICTORY)
                 for offset in victory_offsets():
@@ -160,12 +164,15 @@ class DrawingRound:
                 self.send(Move.VICTORY, 0)
             else:
                 print('Nicken' if command == 'TRUE' else 'Kopfschütteln', 'zum Spieler', side)
-                for target in reaction_joints(self.anchor, command, side):
+                op = Move.WAIT_OFFSET if self.from_wait else Move.JOINTS
+                reference = (0.,) * 6 if self.from_wait else self.anchor
+                for target in reaction_joints(reference, command, side):
                     if self.events.terminal_waiting():
                         break
-                    self.send(Move.JOINTS, *target)
-                self.send(Move.JOINTS, *self.anchor)
-        if self.anchor is not None:
+                    self.send(op, *target)
+                if self.anchor is not None:
+                    self.send(Move.JOINTS, *self.anchor)
+        if save_wait:
             self.send(Move.BACK_TO_WAIT)
 
     def react(self, event, resume):
@@ -173,7 +180,7 @@ class DrawingRound:
         if not event:
             return None
         command, side = event
-        if command == 'FALSE' and (side is None or self.anchor is None):
+        if command == 'FALSE' and not self.has_directed_gesture(side):
             return None
 
         self.send(Move.SAVE_AND_LIFT)
@@ -182,7 +189,7 @@ class DrawingRound:
             command, side = event
             if command == 'STOP':
                 return 'stopped'
-            if command == 'TRUE' or (side and self.anchor is not None):
+            if command == 'TRUE' or self.has_directed_gesture(side):
                 self.gesture(command, side)
             if command == 'TRUE':
                 return 'stopped' if self.events.terminal_waiting() else 'guessed'

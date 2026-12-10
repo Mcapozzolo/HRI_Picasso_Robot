@@ -100,13 +100,13 @@ class IntegrationTests(unittest.TestCase):
             finish = stack.enter_context(os.fdopen(write_fd, 'w', buffering=1))
             stack.enter_context(patch('sys.stdin', stdin))
             stack.enter_context(patch.object(drawing, 'home_gesture'))
-            stack.enter_context(patch.object(cfg, 'GESTURE_JOINTS_DEG', [22, -60, 66, -87, -88, 110]))
+            stack.enter_context(patch.object(cfg, 'GESTURE_JOINTS_DEG', None))
             stack.enter_context(patch.dict(web.CONFIG, roboter='127.0.0.1', port=cards.server.getsockname()[1],
                                           nicht_senden=False))
             stack.enter_context(patch.dict(web.GAME_STATE))
             stack.enter_context(patch.object(web.vosk, 'KaldiRecognizer', return_value=ScriptedSpeech()))
             http = web.app.test_client()
-            game = pool.submit(drawing.draw_loop, controller, cfg.DRAW_DZ, None, cards)
+            game = pool.submit(drawing.draw_loop, controller, cfg.DRAW_DZ, karte=cards, from_wait=True)
             stack.callback(lambda: finish.write('q\n'))
 
             server = make_server('127.0.0.1', 0, web.app, threaded=True)
@@ -134,6 +134,8 @@ class IntegrationTests(unittest.TestCase):
             ops = [op for op, _ in controller.moves]
             self.assertEqual(ops.count(Move.RESTORE), 1)
             self.assertEqual(ops.count(Move.SAVE_WAIT), 2)
+            self.assertNotIn(Move.JOINTS, ops)
+            self.assertIn(Move.WAIT_OFFSET, ops)
             self.assertEqual(ops[-2:], [Move.BACK_TO_WAIT, Move.END])
             self.assertNotIn(Move.VICTORY, ops)
 

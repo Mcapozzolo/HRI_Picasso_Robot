@@ -47,9 +47,10 @@ PEN_PRESS = 0.001   # so tief unter die Berührhöhe drücken, damit der Stift s
 PEN_LIFT = 0.01     # Stift zwischen den Strichen anheben
 WAIT_LIFT = 0.04    # Warteposition: so hoch über dem Papier
 
-# Sechs am Pendant eingelernte Gelenkwinkel in Grad, nahe dem Zeichenfeld.
+# Optional: sechs am Pendant eingelernte Gelenkwinkel in Grad, nahe dem Zeichenfeld.
 # Mit eingespanntem Stift den Weg von der Warteposition und die Gesten prüfen.
-# Ohne eingelernten Wert bleibt im Labor die bisherige Siegesgeste aktiv.
+# Mit --gesten-ab-warteposition verwendet der Arm die aktuell gemessene Wartehaltung.
+# Ohne beides bleibt im Labor die bisherige Siegesgeste aktiv.
 GESTURE_JOINTS_DEG = None
 DRAW_SEGMENT = 0.008    # nach spätestens 8 mm Zeichenweg auf Tipps reagieren
 LOOK_DEG = 12           # Basis dreht zum Spieler; positiv = links
