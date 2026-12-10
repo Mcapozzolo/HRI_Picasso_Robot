@@ -275,12 +275,12 @@ class RoundTests(unittest.TestCase):
     def test_left_rotates_both_measured_poses_about_the_base(self):
         start, nick = richtig_rechts.messpunkte()
         script = controller_program('127.0.0.1', 5000, 'test', [], [], cfg.DRAW_DZ)
-        self.assertAlmostEqual(richtig_rechts.LINKS_BASISVERSATZ, math.radians(24))
-        self.assertIn(f'rl_drehung = p[0, 0, 0, 0, 0, {math.radians(24):.12f}]', script)
+        self.assertAlmostEqual(richtig_rechts.LINKS_BASISVERSATZ, math.radians(48))
+        self.assertIn(f'rl_drehung = p[0, 0, 0, 0, 0, {math.radians(48):.12f}]', script)
         for point, key in ((start, 'start'), (nick, 'nick')):
             q = richtig_rechts.zielgelenke(point, True)
             self.assertEqual(q[1:], point.q[1:])
-            self.assertAlmostEqual(q[0] - point.q[0], math.radians(24))
+            self.assertAlmostEqual(q[0] - point.q[0], math.radians(48))
             self.assertIn(f'rl_{key} = pose_trans(rl_drehung, rr_{key})', script)
             self.assertIn(f'rl_{key}_q = {list(q)}', script)
         with patch.object(richtig_rechts, 'ausfuehren') as run:
@@ -294,8 +294,14 @@ class RoundTests(unittest.TestCase):
         self.assertIn('rr_start = p[' + ', '.join(f'{v:.12f}' for v in start.tcp) + ']', script)
         self.assertIn('rr_nick = p[' + ', '.join(f'{v:.12f}' for v in nick.tcp) + ']', script)
         i = script.index(f'  elif op == {Move.TAUGHT_NOD.value}:')
+        nod = f'{richtig_rechts.A}, {richtig_rechts.V}'
+        transit = f'{richtig_rechts.ANFAHRT_A}, {richtig_rechts.ANFAHRT_V}'
         self.assertEqual(script[i+1:i+4], ['    rr_require(rr_am_ziel(nod_start, nod_start_q))',
-                                           '    rr_move(nod_tip, nod_tip_q)', '    rr_move(nod_start, nod_start_q)'])
+                                           f'    rr_move(nod_tip, nod_tip_q, {nod})',
+                                           f'    rr_move(nod_start, nod_start_q, {nod})'])
+        self.assertLess(richtig_rechts.ANFAHRT_V, richtig_rechts.V)
+        self.assertEqual(sum(line.startswith('    rr_move(') and line.endswith(f', {transit})')
+                             for line in script), 6)
 
     def test_wait_position_and_gesture_targets_are_checked_before_ready(self):
         checks = drawing.preflight_checks(GROUPS, cfg.DRAW_DZ, ANCHOR)

@@ -21,10 +21,12 @@ import uuid
 NAME = "Du hast’s! · Spieler rechts"
 NAME_LINKS = "Du hast’s! · Spieler links"
 NICKANZAHL = 3
-V = 0.05  # m/s
-A = 0.5   # m/s²
-# Abstand zwischen den beiden Blickrichtungen im Zeichenspiel (je 12° zur Mitte).
-LINKS_BASISVERSATZ = math.radians(24)
+V = 0.25  # m/s beim Nicken
+A = 1.2   # m/s² beim Nicken
+ANFAHRT_V = 0.125  # m/s zwischen Zeichenpunkt und Startpose
+ANFAHRT_A = 0.6    # m/s² für Anfahrt und Rückweg
+# Die beobachtete Spielermitte liegt 24° links von der eingelernten rechten Blickrichtung.
+LINKS_BASISVERSATZ = math.radians(48)
 
 
 @dataclass(frozen=True)
@@ -147,7 +149,7 @@ def ausfuehren(roboter_ip=None, home_rad=None, *, nur_pruefen=False, links=False
             setup = bahndefinition(start, nick)
             if links:
                 setup.extend(linke_bahndefinition(start, nick))
-            script = monitored_program(f"hri_nicken_{seite}", befehle, "stopl(0.5)", link.address, link.port,
+            script = monitored_program(f"hri_nicken_{seite}", befehle, f"stopl({A})", link.address, link.port,
                                        link.token, guard=guard, setup=setup)
             def senden():
                 send_joint_program(c, lauf, script)
@@ -416,7 +418,7 @@ def cancel_motion(robot, directory, controller=None):
         (directory / "cancelled").touch()
         active = (directory / "started").exists() and not (directory / "finished").exists()
         if active and not (directory / "stop_sent").exists():
-            command = "stopl(0.5, 1.0)\n" if (directory / "linear").exists() else "stopj(2.0)\n"
+            command = f"stopl({A}, 1.0)\n" if (directory / "linear").exists() else "stopj(2.0)\n"
             if controller is not None:
                 controller.send(command)
             else:
