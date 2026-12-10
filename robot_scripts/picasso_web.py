@@ -6,6 +6,7 @@ Läuft auf dem LAPTOP.
 Starten:
     python picasso_web.py                       # mit Roboter (192.168.1.122:5005)
     python picasso_web.py --nicht-senden        # Testmodus ohne Roboter
+    python picasso_web.py --lokal --nicht-senden  # Test direkt im Browser am Laptop
     python picasso_web.py --vorbereiten         # TrOCR-Modell einmalig herunterladen
 """
 
@@ -35,9 +36,10 @@ vosk.SetLogLevel(-1)
 # ---------------------------------------------------------------------- #
 ROBOTER_IP = '192.168.1.122'
 ROBOTER_PORT = 5005
-VOSK_ORDNER = 'model'
+SKRIPT_ORDNER = os.path.dirname(os.path.abspath(__file__))
+VOSK_ORDNER = os.path.join(SKRIPT_ORDNER, 'model')
 MODELL_NAME = 'microsoft/trocr-small-handwritten'
-MODELL_ORDNER = 'trocr_modell'
+MODELL_ORDNER = os.path.join(SKRIPT_ORDNER, 'trocr_modell')
 SCHWELLE = 0.80
 ABSTAND = 0.08
 RAHMEN = (0.15, 0.30, 0.85, 0.70)  # (links, oben, rechts, unten)
@@ -205,7 +207,7 @@ def vorbereiten():
     print(f'Lade {MODELL_NAME} herunter ...')
     TrOCRProcessor.from_pretrained(MODELL_NAME).save_pretrained(MODELL_ORDNER)
     VisionEncoderDecoderModel.from_pretrained(MODELL_NAME).save_pretrained(MODELL_ORDNER)
-    print(f'Fertig: Modell liegt in ./{MODELL_ORDNER}')
+    print(f'Fertig: Modell liegt in {MODELL_ORDNER}')
 
 
 # ---------------------------------------------------------------------- #
@@ -740,6 +742,7 @@ def main():
     ap.add_argument('--roboter', default=ROBOTER_IP)
     ap.add_argument('--port', type=int, default=ROBOTER_PORT)
     ap.add_argument('--web-port', type=int, default=5000)
+    ap.add_argument('--lokal', action='store_true', help='Webinterface nur auf diesem Laptop über HTTP öffnen')
     ap.add_argument('--nicht-senden', action='store_true', help='Testmodus ohne Roboter')
     args = ap.parse_args()
 
@@ -758,8 +761,10 @@ def main():
     VOSK_MODEL = vosk.Model(VOSK_ORDNER)
     LESER = Leser()
 
-    print(f'Server bereit! Im Browser öffnen: https://localhost:{args.web_port}')
-    app.run(host='0.0.0.0', port=args.web_port, ssl_context='adhoc', threaded=True)
+    host = '127.0.0.1' if args.lokal else '0.0.0.0'
+    protokoll = 'http' if args.lokal else 'https'
+    print(f'Im Browser öffnen: {protokoll}://localhost:{args.web_port}')
+    app.run(host=host, port=args.web_port, ssl_context=None if args.lokal else 'adhoc', threaded=True)
 
 
 if __name__ == '__main__':
